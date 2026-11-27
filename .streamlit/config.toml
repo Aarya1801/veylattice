@@ -1,0 +1,16 @@
+# Streamlit configuration. Theme values track the v2 design tokens in
+# docs/SPECIFICATION.md. The application UI is implemented in Phase 5.
+
+[theme]
+base = "light"
+backgroundColor = "#FAFAF9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#18181B"
+primaryColor = "#166C60"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true

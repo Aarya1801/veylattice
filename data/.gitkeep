@@ -1,0 +1,3 @@
+# Immutable JSON business fixtures (requests, finance, identity, policies) and
+# the test-only expected_results are added in Phase 2. replays/ holds sanitised
+# captured traces. This placeholder keeps the directory in version control.
