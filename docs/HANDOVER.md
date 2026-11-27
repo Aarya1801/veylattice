@@ -30,12 +30,14 @@ Non-negotiables:
 
 ## 3. Current development status
 - **Phase 0 (planning docs)** and **Phase 1 (foundation/tooling)**: complete and committed.
-- **Phase 2 (domain and data layer)**: implemented and committed (`2225a67`, CI green).
-  Independently reviewed by **OpenAI Codex** → FAIL (6×P1, 1×P2). Corrections applied
-  (see `docs/reviews/PHASE_2.md`); **a follow-up Codex re-review is PENDING** — do not
-  treat the corrections as independently verified.
+- **Phase 2 (domain and data layer)**: implemented. Codex reviewed `2225a67` (6×P1,
+  1×P2) → corrected in `0dbb975`; Codex re-reviewed `0dbb975`, **confirmed the seven
+  original findings resolved**, and raised **two further P1 defects** (snapshot/version
+  provenance, retrieval-ledger consistency). Those are now corrected too (see
+  `docs/reviews/PHASE_2.md`). **A follow-up Codex re-review of the P1 #8/#9 corrections
+  is PENDING** — do not treat them as independently verified.
 - **Local verification after corrections:** `uv lock --check`, `uv sync --locked`,
-  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 99 passed**.
+  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 108 passed**.
   All eight canonical scenarios still match the unchanged oracle.
 - **Phases 3–7: not implemented.**
 
@@ -66,6 +68,10 @@ Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseO
 - `authoritative_scope(request) -> AllowedReferences` — the exact minimal scope a
   case may retrieve (own supplier/PO, or own employee/software). Fixtures whose
   declared `allowed_references` differ are rejected on load (`DataIntegrityError`).
+- The repository is the **single authoritative snapshot**: `.fixture_version` (content
+  hash of the exact fixture bytes loaded, retained) and `.catalogue` (a
+  `PolicyCatalogue` from the same directory, with `.content_hash`). It satisfies the
+  `policies.Snapshot` protocol used to build/verify receipts.
 - `get_related_records(request_id, record_type) -> tuple` — case-scoped;
   `RELATED_TYPES = {invoice_history, manager_approval, licence}`.
 - `collect_case_evidence(request_id) -> FinanceEvidence | ItEvidence` — performs
@@ -87,21 +93,28 @@ Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseO
 **`veylattice/policies.py`** — pure engine + receipt assembly.
 - `PolicyCatalogue(data_dir=None)`: `.policy_id(wf)`, `.version(wf)`, `.label(wf, id)`,
   `.reference(wf, id)`, `.required_check_ids(wf)`; `default_catalogue()`.
-- Check ID constants (`FIN_*`, `IT_*`); `EvidenceIntegrityError`.
+- Check ID constants (`FIN_*`, `IT_*`); `EvidenceIntegrityError`;
+  `Snapshot` (Protocol: `.catalogue`, `.fixture_version`); `PolicyCatalogue.content_hash`.
 - `evaluate(request, evidence, catalogue=None) -> PolicyEvaluation` — validates
   evidence identities against case inputs first (raises `EvidenceIntegrityError`).
-- `verify_receipt(receipt, request, evidence, *, catalogue=None, data_dir=None) -> VerificationStatus`
-  — **authoritative**: recomputes the canonical evaluation from trusted context and
-  requires the receipt to match exactly. The receipt's own values are NOT trusted,
-  and the stored `verification_status` is NOT trusted (always re-verify).
-- `build_receipt(request, evidence, *, catalogue=None, run_id=None, proposed_action=None,
-  summary=None, communication_draft=None, data_dir=None) -> DecisionReceipt` — recomputes
-  the evaluation itself; `DecisionReceipt` is `frozen`.
+- `validate_retrieval_ledger(request, evidence)` — raises `EvidenceIntegrityError` if a
+  retrieval entry contradicts the typed records (status vs record/collection, scope,
+  NO_REFERENCE/NOT_REQUESTED semantics, duplicates, incomplete/invalid entries).
+- `verify_receipt(receipt, request, evidence, snapshot) -> VerificationStatus`
+  — **authoritative**: recomputes the canonical evaluation + validates the retrieval
+  ledger using `snapshot.catalogue`, and requires the receipt to match exactly,
+  including version hashes taken from the SAME snapshot. The receipt's own values and
+  stored `verification_status` are NOT trusted (always re-verify).
+- `build_receipt(request, evidence, snapshot, *, run_id=None, proposed_action=None,
+  summary=None, communication_draft=None) -> DecisionReceipt` — recomputes the
+  evaluation and stamps version hashes from the one `snapshot`; `DecisionReceipt` is `frozen`.
 
 **`veylattice/config.py`** — `find_repo_root()`, `data_dir()` (env override
 `VEYLATTICE_DATA_DIR`), `Settings` (`mode∈{sample,replay,live}`, `anthropic_model`,
-`db_path`, `has_api_key`), `load_settings(environ=None)`, `fixture_version(dir=None)`,
-`policy_version(dir=None)` (both short sha256 content hashes), file-name constants.
+`db_path`, `has_api_key`), `load_settings(environ=None)`, `content_hash(parts)` (short
+sha256 over the exact *loaded* bytes — used by the repository and catalogue to bind
+their retained hashes), file-name constants. (The old cached path-based
+`fixture_version`/`policy_version` were removed.)
 
 **`veylattice/evaluation.py`** — `load_expected_results(data_dir=None) -> dict[str, ExpectedOutcome]`.
 The live evaluation runner is Phase 6; only the oracle loader exists now.
@@ -137,8 +150,11 @@ through `FixtureRepository` directly.
   match the case inputs is rejected (`EvidenceIntegrityError`) before evaluation.
   Receipt verification re-derives the canonical result from trusted context; a stored
   `verified` status is never trusted on its own.
-- **Version tracking.** Receipts store `fixture_version` and `policy_content_hash`
-  (content hashes) plus the semantic `policy_version` ("1.0.0").
+- **Version tracking / snapshot provenance.** Receipts store `fixture_version` and
+  `policy_content_hash` (content hashes) plus the semantic `policy_version` ("1.0.0").
+  These are bound to the **one snapshot** (the `FixtureRepository`) that supplied the
+  evaluation — hashes are computed from the exact loaded bytes and retained, never
+  re-read from a path — so a receipt verifies only against a matching snapshot.
 - **Oracle isolation.** `expected_results.json` is loaded only by
   `evaluation.load_expected_results` and is never referenced by `repository`/`policies`/
   `models`. Do not wire it into any scoped read, tool, or the agent's prompt.
@@ -164,14 +180,16 @@ into the agent's system prompt or runtime context.**
 
 ## 7. Known limitations and deferred work
 - Implemented: domain models, fixtures, scoped repository, deterministic policy
-  engines, Decision Receipt model + authoritative verification, config/version helpers,
-  SQLite schema (with composite FKs) + seeding, oracle loader, 99 offline tests.
+  engines, Decision Receipt model + authoritative, snapshot-bound verification with
+  retrieval-ledger validation, config helpers, SQLite schema (with composite FKs) +
+  seeding, oracle loader, 108 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT prove a genuine agent run, mandatory tool activity, or evidence provenance.
   **Phase 3 must additionally verify the current-investigation retrieval ledger,
   mandatory tool activity, evidence references and the final recommendation against
   observed execution.**
-- **A follow-up independent (Codex) re-review of the P1/P2 corrections is PENDING.**
+- **A follow-up independent (Codex) re-review of the P1 #8/#9 corrections is PENDING**
+  (Codex has confirmed the original seven findings at `0dbb975`).
 - Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
   state machine, atomic decision/action recording, restart recovery (Phase 4); UI
   (Phase 5); live evaluation (Phase 6); release assets (Phase 7).

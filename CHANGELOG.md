@@ -1,5 +1,14 @@
 # Changelog
 ## Unreleased
+### Phase 2 — Follow-up review corrections (Codex)
+Corrections for two further P1 findings from Codex's re-review of commit `0dbb975`
+(which confirmed the original seven findings resolved). See `docs/reviews/PHASE_2.md`.
+No dependencies/workflows/features added; frozen planning docs, fixtures and oracle unchanged.
+- **Snapshot/version provenance (P1 #8):** version identifiers are now bound to the actual loaded snapshot. `PolicyCatalogue.content_hash` and `FixtureRepository.fixture_version` are computed from the exact loaded bytes and retained; the repository owns its catalogue from the same directory (one authoritative snapshot). `build_receipt`/`verify_receipt` take a single `snapshot` (exposing `.catalogue` and `.fixture_version`) instead of `catalogue`/`data_dir`; the cached path-based `config.fixture_version`/`config.policy_version` are removed in favour of `config.content_hash`.
+- **Retrieval-ledger consistency (P1 #9):** `policies.validate_retrieval_ledger` validates each `RetrievalEvidence` entry against the trusted request and typed records (identity/scope, status vs the actual record/collection, NO_REFERENCE/NOT_REQUESTED semantics, invalid/duplicate/incomplete entries); runs in both build and verify. Valid negative evidence (FIN-004, IT-004) preserved.
+- Updated `docs/reviews/PHASE_2.md` and `docs/HANDOVER.md`.
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` pass; `uv run pytest -q` = 108 passed; all eight canonical scenarios still match the unchanged oracle.
+
 ### Phase 2 — Independent review corrections (Codex)
 Corrections for six P1 and one P2 finding from the independent Codex review of
 commit `2225a67` (see `docs/reviews/PHASE_2.md`). No dependencies, workflows or

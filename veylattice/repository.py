@@ -38,6 +38,7 @@ from .models import (
     Supplier,
     Workflow,
 )
+from .policies import PolicyCatalogue
 
 # Record types retrievable via get_entity (single record) and get_related_records.
 ENTITY_TYPES: frozenset[str] = frozenset({"supplier", "purchase_order", "employee", "software"})
@@ -107,15 +108,23 @@ class FixtureRepository:
         self._approvals: tuple[ManagerApproval, ...] = ()
         self._licences: dict[str, LicenceRecord] = {}
         self._requests: dict[str, BusinessRequest] = {}
+        self._fixture_version = ""
+        self._catalogue: PolicyCatalogue | None = None
         self._load()
 
     # -- loading ----------------------------------------------------------- #
 
-    def _read_json(self, name: str) -> dict:
-        return json.loads((self._dir / name).read_text(encoding="utf-8"))
-
     def _load(self) -> None:
-        finance = self._read_json(config.FINANCE_FILE)
+        # Read the agent-visible fixture bytes once, bind the snapshot hash to
+        # exactly those bytes, then parse them. The hash never re-reads a file.
+        raw_bytes: dict[str, bytes] = {
+            name: (self._dir / name).read_bytes() for name in config.FIXTURE_FILES
+        }
+        self._fixture_version = config.content_hash(
+            (name, raw_bytes[name]) for name in config.FIXTURE_FILES
+        )
+
+        finance = json.loads(raw_bytes[config.FINANCE_FILE])
         self._suppliers = _unique_index(
             [Supplier(**s) for s in finance["suppliers"]], "supplier_id", "supplier"
         )
@@ -126,7 +135,7 @@ class FixtureRepository:
         )
         self._invoice_history = tuple(InvoiceHistoryEntry(**e) for e in finance["invoice_history"])
 
-        identity = self._read_json(config.IDENTITY_FILE)
+        identity = json.loads(raw_bytes[config.IDENTITY_FILE])
         self._employees = _unique_index(
             [Employee(**e) for e in identity["employees"]], "employee_id", "employee"
         )
@@ -140,10 +149,10 @@ class FixtureRepository:
             [LicenceRecord(**lic) for lic in identity["licences"]], "software_id", "licence"
         )
 
-        requests = self._read_json(config.REQUESTS_FILE)
+        requests = json.loads(raw_bytes[config.REQUESTS_FILE])
         self._requests = {}
-        for raw in requests["requests"]:
-            data = dict(raw)
+        for entry in requests["requests"]:
+            data = dict(entry)
             data["allowed_references"] = AllowedReferences(**data.get("allowed_references", {}))
             request = BusinessRequest(**data)
             if request.request_id in self._requests:
@@ -151,6 +160,20 @@ class FixtureRepository:
             self._requests[request.request_id] = request
 
         self._validate_request_scopes()
+        # The repository is the single authoritative snapshot: fixtures and the
+        # policy catalogue are loaded from the same directory.
+        self._catalogue = PolicyCatalogue(self._dir)
+
+    @property
+    def fixture_version(self) -> str:
+        """Content hash of the fixture snapshot actually loaded (retained)."""
+        return self._fixture_version
+
+    @property
+    def catalogue(self) -> PolicyCatalogue:
+        """The policy catalogue loaded from this repository's directory."""
+        assert self._catalogue is not None
+        return self._catalogue
 
     def _validate_request_scopes(self) -> None:
         """Each case's declared ``allowed_references`` must EXACTLY equal the

@@ -139,6 +139,81 @@ deleted so the hardened constraints take effect; nothing is deleted automaticall
 - Agent engine, approval/state machine, UI, live evaluation and release assets
   remain unimplemented (Phases 3–7).
 
+## Follow-up review (corrective commit `0dbb975`)
+Codex independently re-reviewed corrective commit
+`0dbb975e471473ec7d96300f25b54ebd4c8763e3`. It confirmed **all seven original
+findings resolved at their intended boundaries**, independently ran the suite
+(**99 passing tests**), and reproduced all eight canonical outcomes and individual
+check statuses against the unchanged oracle.
+
+Codex reproduced **two further P1 defects**; the owner accepted both and authorised
+correcting only these two.
+
+### P1 #8 — Snapshot/version integrity
+- **Root cause:** receipt version identifiers were stamped/compared by re-hashing
+  files at a path via `config.fixture_version`/`config.policy_version` (cached with
+  `lru_cache`), independent of the catalogue and repository that actually supplied
+  the evaluation. This allowed: (1) an alternate directory's hash on a default-policy
+  evaluation; (2) an alternate catalogue's evaluation with the canonical hash; and
+  (3) a stale cached hash surviving a changed fixture.
+- **Correction:** version identifiers are now bound to the loaded snapshot.
+  `PolicyCatalogue` computes and retains `content_hash` from the exact bytes it
+  parsed; `FixtureRepository` computes and retains `fixture_version` from the exact
+  fixture bytes it loaded and owns its `PolicyCatalogue` from the same directory
+  (the single authoritative snapshot). `build_receipt`/`verify_receipt` now take one
+  `snapshot` and read both hashes and the catalogue from it — no path re-reads, no
+  cache. The cached path-based hashers were removed.
+- **Tests:** `test_version_identifiers_bound_to_snapshot`,
+  `test_receipt_rejected_against_changed_policy_snapshot`,
+  `test_receipt_rejected_against_changed_fixture_snapshot`,
+  `test_loaded_snapshot_hash_stable_if_source_changes`, and the matching-snapshot
+  verification tests.
+
+### P1 #9 — Contradictory retrieval evidence
+- **Root cause:** the retrieval ledger (`RetrievalEvidence` entries) was never
+  validated against the typed records in the same bundle, so an entry could claim a
+  present PO was ABSENT, or that a different record was RETRIEVED, while evaluation
+  used the (correct) typed record and the receipt still verified.
+- **Correction:** `validate_retrieval_ledger(request, evidence)` validates every
+  retrieval entry against the trusted request and typed evidence — record identity &
+  scope, status vs the actual typed record/collection, NO_REFERENCE only for a truly
+  missing reference, rejection of NOT_REQUESTED as success/absence, invalid record
+  types, duplicates and incomplete retrieval. It runs in both `build_receipt` and
+  `verify_receipt`. Valid negative evidence (FIN-004 missing PO, IT-004 missing
+  approval) is preserved.
+- **Tests:** `test_retrieval_claiming_present_record_absent_is_rejected` (repro A),
+  `test_retrieval_claiming_other_record_retrieved_is_rejected` (repro B),
+  `test_contradictory_retrieval_receipt_fails_verification`,
+  `test_it_retrieval_claiming_present_licence_absent_is_rejected`,
+  `test_it_retrieval_claiming_empty_approval_retrieved_is_rejected`,
+  `test_receipt_verified_for_correct_escalation`,
+  `test_it_missing_approval_negative_evidence_verifies`.
+
+### Public interface changes (this cycle)
+- `build_receipt(request, evidence, snapshot, *, run_id=None, proposed_action=None, …)`
+  and `verify_receipt(receipt, request, evidence, snapshot)` now take one `snapshot`
+  (any object exposing `catalogue` and `fixture_version`; `FixtureRepository`
+  satisfies it) instead of `catalogue`/`data_dir`.
+- New: `PolicyCatalogue.content_hash`, `FixtureRepository.fixture_version` /
+  `.catalogue`, `policies.Snapshot` (Protocol), `policies.validate_retrieval_ledger`,
+  `config.content_hash` (replacing the removed cached `fixture_version`/`policy_version`).
+
+### Snapshot ownership and provenance contract
+`FixtureRepository` is the single authoritative snapshot: it loads fixtures and the
+policy catalogue from one directory and retains content hashes bound to the exact
+loaded bytes. A receipt's provenance (`policy_content_hash`, `fixture_version`,
+policy id/version and evaluated checks) always describes that one snapshot, and a
+receipt verifies only against a snapshot whose content matches. Actual observed
+tool-execution provenance remains a Phase 3 obligation.
+
+### Post-correction verification (local)
+`uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+`uv run ruff format --check .` pass; `uv run pytest -q` → **108 passed**; all eight
+canonical scenarios and their individual check statuses still match the unchanged
+oracle. No dependencies added; frozen planning documents, canonical fixtures and the
+oracle unchanged.
+
 ## Follow-up independent verification
-**PENDING.** Codex has **not** re-reviewed these corrections. This record must not
-claim the corrections are independently verified until a follow-up review occurs.
+**PENDING.** Codex has confirmed the original seven findings (at `0dbb975`) but has
+**not** yet re-reviewed the P1 #8 / #9 corrections. This record must not claim those
+two corrections are independently verified until a follow-up review occurs.

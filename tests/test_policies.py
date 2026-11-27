@@ -6,10 +6,13 @@ Edge cases construct evidence directly to exercise precedence rules that the
 eight canonical cases do not cover.
 """
 
+import json
+import shutil
+
 import pytest
 from pydantic import ValidationError
 
-from veylattice import policies
+from veylattice import config, policies
 from veylattice.evaluation import load_expected_results
 from veylattice.models import (
     AllowedReferences,
@@ -19,6 +22,7 @@ from veylattice.models import (
     Coverage,
     DecisionReceipt,
     Employee,
+    EvidenceStatus,
     FinanceCaseInputs,
     FinanceEvidence,
     InvoiceHistoryEntry,
@@ -477,28 +481,39 @@ def test_it_rejects_mismatched_identity_evidence(evidence_factory) -> None:
 def test_receipt_verified_when_action_matches(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    outcome = policies.evaluate(request, evidence).allowed_outcome
-    receipt = policies.build_receipt(request, evidence, proposed_action=outcome)
+    outcome = policies.evaluate(request, evidence, repo.catalogue).allowed_outcome
+    receipt = policies.build_receipt(request, evidence, repo, proposed_action=outcome)
     assert receipt.verification_status == VerificationStatus.VERIFIED
-    assert policies.verify_receipt(receipt, request, evidence) == VerificationStatus.VERIFIED
+    assert policies.verify_receipt(receipt, request, evidence, repo) == VerificationStatus.VERIFIED
     assert receipt.coverage.complete
 
 
 def test_receipt_verified_for_correct_escalation(repo: FixtureRepository) -> None:
-    # "Verified" does not require all checks to pass — a correct escalation verifies.
+    # "Verified" does not require all checks to pass — a correct escalation with
+    # valid negative evidence (FIN-004 missing PO) verifies.
     request = repo.get_request("FIN-004")
     evidence = repo.collect_case_evidence("FIN-004")
-    outcome = policies.evaluate(request, evidence).allowed_outcome
-    receipt = policies.build_receipt(request, evidence, proposed_action=outcome)
+    outcome = policies.evaluate(request, evidence, repo.catalogue).allowed_outcome
+    receipt = policies.build_receipt(request, evidence, repo, proposed_action=outcome)
     assert outcome == Outcome.ESCALATE_FINANCE_REVIEW
-    assert policies.verify_receipt(receipt, request, evidence) == VerificationStatus.VERIFIED
+    assert policies.verify_receipt(receipt, request, evidence, repo) == VerificationStatus.VERIFIED
+
+
+def test_it_missing_approval_negative_evidence_verifies(repo: FixtureRepository) -> None:
+    # IT-004's genuinely-missing approval is valid negative evidence.
+    request = repo.get_request("IT-004")
+    evidence = repo.collect_case_evidence("IT-004")
+    outcome = policies.evaluate(request, evidence, repo.catalogue).allowed_outcome
+    receipt = policies.build_receipt(request, evidence, repo, proposed_action=outcome)
+    assert outcome == Outcome.REQUEST_MANAGER_APPROVAL
+    assert policies.verify_receipt(receipt, request, evidence, repo) == VerificationStatus.VERIFIED
 
 
 def test_receipt_needs_recommendation_without_action(repo: FixtureRepository) -> None:
     request = repo.get_request("IT-001")
     evidence = repo.collect_case_evidence("IT-001")
-    receipt = policies.build_receipt(request, evidence)
-    assert policies.verify_receipt(request=request, evidence=evidence, receipt=receipt) == (
+    receipt = policies.build_receipt(request, evidence, repo)
+    assert policies.verify_receipt(receipt, request, evidence, repo) == (
         VerificationStatus.NEEDS_RECOMMENDATION
     )
 
@@ -507,18 +522,18 @@ def test_receipt_rejected_on_action_mismatch(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
     receipt = policies.build_receipt(
-        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
     tampered = receipt.model_copy(update={"proposed_action": Outcome.ESCALATE_DUPLICATE})
-    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence, repo) == VerificationStatus.REJECTED
 
 
 def test_verification_rejects_unsupported_outcome(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    receipt = policies.build_receipt(request, evidence)
+    receipt = policies.build_receipt(request, evidence, repo)
     tampered = receipt.model_copy(update={"proposed_action": Outcome.ROUTE_TO_FULFILMENT})
-    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence, repo) == VerificationStatus.REJECTED
 
 
 # Codex P1 #1 confirmed reproductions: receipts that previously "verified".
@@ -545,7 +560,7 @@ def test_invented_check_receipt_is_rejected(repo: FixtureRepository) -> None:
         policy_content_hash="0000",
         fixture_version="0000",
     )
-    assert policies.verify_receipt(forged, request, evidence) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(forged, request, evidence, repo) == VerificationStatus.REJECTED
 
 
 def test_real_checks_with_wrong_allowed_outcome_is_rejected(repo: FixtureRepository) -> None:
@@ -554,7 +569,7 @@ def test_real_checks_with_wrong_allowed_outcome_is_rejected(repo: FixtureReposit
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
     receipt = policies.build_receipt(
-        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
     flipped = tuple(
         c.model_copy(update={"status": CheckStatus.FAIL})
@@ -563,18 +578,20 @@ def test_real_checks_with_wrong_allowed_outcome_is_rejected(repo: FixtureReposit
         for c in receipt.checks
     )
     tampered = receipt.model_copy(update={"checks": flipped})
-    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence, repo) == VerificationStatus.REJECTED
 
 
 def test_verification_rejects_mismatched_request(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
     receipt = policies.build_receipt(
-        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
     other = repo.get_request("FIN-001")
     other_evidence = repo.collect_case_evidence("FIN-001")
-    assert policies.verify_receipt(receipt, other, other_evidence) == VerificationStatus.REJECTED
+    assert (
+        policies.verify_receipt(receipt, other, other_evidence, repo) == VerificationStatus.REJECTED
+    )
 
 
 # Codex P1 #2: a verified receipt's canonical content is immutable; tampering via
@@ -585,7 +602,7 @@ def test_verified_receipt_is_frozen(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
     receipt = policies.build_receipt(
-        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
     with pytest.raises(ValidationError):
         receipt.proposed_action = Outcome.ESCALATE_DUPLICATE  # type: ignore[misc]
@@ -608,20 +625,149 @@ def test_model_copy_tampering_fails_reverification(repo: FixtureRepository, tamp
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
     receipt = policies.build_receipt(
-        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
     assert receipt.verification_status == VerificationStatus.VERIFIED
     tampered = receipt.model_copy(update=tamper)
     # The stale stored status must never be trusted; re-verification rejects it.
-    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence, repo) == VerificationStatus.REJECTED
 
 
-def test_build_receipt_records_version_identifiers(repo: FixtureRepository) -> None:
-    from veylattice import config
+# -- snapshot / version provenance (Codex P1 #8) --------------------------- #
 
+
+def _fixture_copy(dest) -> None:
+    src = config.data_dir()
+    for name in (
+        config.REQUESTS_FILE,
+        config.FINANCE_FILE,
+        config.IDENTITY_FILE,
+        config.POLICIES_FILE,
+        config.EXPECTED_RESULTS_FILE,
+    ):
+        shutil.copy(src / name, dest / name)
+
+
+def test_version_identifiers_bound_to_snapshot(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    receipt = policies.build_receipt(request, evidence)
+    receipt = policies.build_receipt(request, evidence, repo)
     assert receipt.policy_version == "1.0.0"
-    assert receipt.policy_content_hash == config.policy_version()
-    assert receipt.fixture_version == config.fixture_version()
+    # Hashes come from the snapshot that supplied the evaluation, not a path re-read.
+    assert receipt.policy_content_hash == repo.catalogue.content_hash
+    assert receipt.fixture_version == repo.fixture_version
+
+
+def test_receipt_rejected_against_changed_policy_snapshot(
+    repo: FixtureRepository, tmp_path
+) -> None:
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    # Build an alternate snapshot with a bumped policy version + changed label.
+    _fixture_copy(tmp_path)
+    policy = json.loads((tmp_path / config.POLICIES_FILE).read_text(encoding="utf-8"))
+    policy["finance"]["version"] = "2.0.0"
+    policy["finance"]["checks"][0]["label"] = "Changed label"
+    (tmp_path / config.POLICIES_FILE).write_text(json.dumps(policy), encoding="utf-8")
+    alt = FixtureRepository(tmp_path)
+    # The canonical receipt must not verify against the alternate policy snapshot.
+    assert policies.verify_receipt(receipt, request, evidence, alt) == VerificationStatus.REJECTED
+
+
+def test_receipt_rejected_against_changed_fixture_snapshot(
+    repo: FixtureRepository, tmp_path
+) -> None:
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    _fixture_copy(tmp_path)
+    finance = json.loads((tmp_path / config.FINANCE_FILE).read_text(encoding="utf-8"))
+    for po in finance["purchase_orders"]:
+        if po["purchase_order_id"] == "PO-2102":
+            po["amount_minor"] = 999999
+    (tmp_path / config.FINANCE_FILE).write_text(json.dumps(finance), encoding="utf-8")
+    alt = FixtureRepository(tmp_path)
+    assert alt.fixture_version != repo.fixture_version
+    assert policies.verify_receipt(receipt, request, evidence, alt) == VerificationStatus.REJECTED
+
+
+def test_loaded_snapshot_hash_stable_if_source_changes(tmp_path) -> None:
+    _fixture_copy(tmp_path)
+    repo = FixtureRepository(tmp_path)
+    original = repo.fixture_version
+    # Change the file on disk AFTER loading.
+    finance = json.loads((tmp_path / config.FINANCE_FILE).read_text(encoding="utf-8"))
+    finance["purchase_orders"][0]["amount_minor"] = 1
+    (tmp_path / config.FINANCE_FILE).write_text(json.dumps(finance), encoding="utf-8")
+    # The loaded snapshot keeps its identity; a fresh load reflects the change.
+    assert repo.fixture_version == original
+    assert FixtureRepository(tmp_path).fixture_version != original
+
+
+# -- retrieval-ledger consistency (Codex P1 #9) ---------------------------- #
+
+
+def _tamper_retrieval(evidence, record_type, **updates):
+    retrieval = tuple(
+        e.model_copy(update=updates) if e.record_type == record_type else e
+        for e in evidence.retrieval
+    )
+    return evidence.model_copy(update={"retrieval": retrieval})
+
+
+def test_retrieval_claiming_present_record_absent_is_rejected(repo: FixtureRepository) -> None:
+    # Reproduction A: typed PO-2102 present, but retrieval claims it is ABSENT.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    bad = _tamper_retrieval(evidence, "purchase_order", status=EvidenceStatus.ABSENT)
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(
+            request, bad, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        )
+
+
+def test_retrieval_claiming_other_record_retrieved_is_rejected(repo: FixtureRepository) -> None:
+    # Reproduction B: retrieval claims PO-2090 (another case's PO) was retrieved.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    bad = _tamper_retrieval(evidence, "purchase_order", record_id="PO-2090")
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(
+            request, bad, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        )
+
+
+def test_contradictory_retrieval_receipt_fails_verification(repo: FixtureRepository) -> None:
+    # A forged receipt carrying a contradictory ledger must not verify.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    good = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    bad = _tamper_retrieval(evidence, "purchase_order", status=EvidenceStatus.ABSENT)
+    forged = good.model_copy(update={"evidence": bad.retrieval})
+    assert policies.verify_receipt(forged, request, bad, repo) == VerificationStatus.REJECTED
+
+
+def test_it_retrieval_claiming_present_licence_absent_is_rejected(repo: FixtureRepository) -> None:
+    request = repo.get_request("IT-001")
+    evidence = repo.collect_case_evidence("IT-001")
+    bad = _tamper_retrieval(evidence, "licence", status=EvidenceStatus.ABSENT)
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(request, bad, repo, proposed_action=Outcome.ROUTE_TO_FULFILMENT)
+
+
+def test_it_retrieval_claiming_empty_approval_retrieved_is_rejected(
+    repo: FixtureRepository,
+) -> None:
+    # IT-004 has no approval; a ledger claiming the approval lookup RETRIEVED lies.
+    request = repo.get_request("IT-004")
+    evidence = repo.collect_case_evidence("IT-004")
+    bad = _tamper_retrieval(evidence, "manager_approval", status=EvidenceStatus.RETRIEVED)
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(request, bad, repo, proposed_action=Outcome.REQUEST_MANAGER_APPROVAL)

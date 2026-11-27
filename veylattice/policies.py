@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Protocol
 
 from . import config
 from .models import (
@@ -23,10 +24,12 @@ from .models import (
     CheckStatus,
     Coverage,
     DecisionReceipt,
+    EvidenceStatus,
     FinanceEvidence,
     ItEvidence,
     Outcome,
     PolicyEvaluation,
+    RetrievalEvidence,
     VerificationStatus,
     Workflow,
     outcomes_for,
@@ -108,6 +111,122 @@ def _validate_it_evidence(request: BusinessRequest, evidence: ItEvidence) -> Non
             raise EvidenceIntegrityError("approval does not match the case employee and software")
 
 
+def _index_retrieval(evidence, allowed_types: set[str]) -> dict[str, RetrievalEvidence]:
+    by_type: dict[str, RetrievalEvidence] = {}
+    for entry in evidence.retrieval:
+        if entry.record_type not in allowed_types:
+            raise EvidenceIntegrityError(
+                f"invalid retrieval record_type {entry.record_type!r} for this workflow"
+            )
+        if entry.record_type in by_type:
+            raise EvidenceIntegrityError(f"duplicate retrieval entry for {entry.record_type}")
+        by_type[entry.record_type] = entry
+    missing = allowed_types - set(by_type)
+    if missing:
+        raise EvidenceIntegrityError(f"incomplete retrieval: missing {sorted(missing)} entr(y/ies)")
+    return by_type
+
+
+def _check_entity_entry(entry, typed_record, record_id_attr: str, expected_id: str) -> None:
+    """Validate a single-record retrieval entry against the typed record."""
+    if entry.record_id != expected_id:
+        raise EvidenceIntegrityError(
+            f"{entry.record_type}: id {entry.record_id!r} out of scope, expected {expected_id!r}"
+        )
+    if entry.status is EvidenceStatus.RETRIEVED:
+        if typed_record is None or getattr(typed_record, record_id_attr) != expected_id:
+            raise EvidenceIntegrityError(
+                f"{entry.record_type}: RETRIEVED but typed record is absent or mismatched"
+            )
+    elif entry.status is EvidenceStatus.ABSENT:
+        if typed_record is not None:
+            raise EvidenceIntegrityError(
+                f"{entry.record_type}: ABSENT but a typed record is present"
+            )
+    else:  # NO_REFERENCE / NOT_REQUESTED
+        raise EvidenceIntegrityError(
+            f"{entry.record_type}: invalid status {entry.status} for a referenced lookup"
+        )
+
+
+def _check_collection_entry(entry, collection, expected_id: str) -> None:
+    if entry.record_id != expected_id:
+        raise EvidenceIntegrityError(
+            f"retrieval {entry.record_type} scoped to {entry.record_id!r}, expected {expected_id!r}"
+        )
+    if entry.status is EvidenceStatus.RETRIEVED:
+        if len(collection) == 0:
+            raise EvidenceIntegrityError(
+                f"{entry.record_type}: RETRIEVED but the collection is empty"
+            )
+    elif entry.status is EvidenceStatus.ABSENT:
+        if len(collection) != 0:
+            raise EvidenceIntegrityError(
+                f"{entry.record_type}: ABSENT but the collection is non-empty"
+            )
+    else:  # NO_REFERENCE / NOT_REQUESTED
+        raise EvidenceIntegrityError(
+            f"{entry.record_type}: invalid status {entry.status} for a collection lookup"
+        )
+
+
+def _validate_finance_retrieval(request: BusinessRequest, evidence: FinanceEvidence) -> None:
+    inputs = request.finance_inputs
+    assert inputs is not None
+    by_type = _index_retrieval(evidence, {"supplier", "purchase_order", "invoice_history"})
+
+    _check_entity_entry(by_type["supplier"], evidence.supplier, "supplier_id", inputs.supplier_ref)
+
+    po_entry = by_type["purchase_order"]
+    if inputs.po_ref is None:
+        if (
+            po_entry.status is not EvidenceStatus.NO_REFERENCE
+            or po_entry.record_id is not None
+            or evidence.purchase_order is not None
+        ):
+            raise EvidenceIntegrityError(
+                "purchase_order retrieval inconsistent with an unreferenced PO"
+            )
+    else:
+        _check_entity_entry(po_entry, evidence.purchase_order, "purchase_order_id", inputs.po_ref)
+
+    _check_collection_entry(
+        by_type["invoice_history"], evidence.invoice_history, inputs.supplier_ref
+    )
+
+
+def _validate_it_retrieval(request: BusinessRequest, evidence: ItEvidence) -> None:
+    inputs = request.it_inputs
+    assert inputs is not None
+    by_type = _index_retrieval(evidence, {"employee", "software", "manager_approval", "licence"})
+
+    _check_entity_entry(by_type["employee"], evidence.employee, "employee_id", inputs.employee_ref)
+    _check_entity_entry(by_type["software"], evidence.software, "software_id", inputs.software_ref)
+    _check_collection_entry(
+        by_type["manager_approval"],
+        evidence.approvals,
+        f"{inputs.employee_ref}:{inputs.software_ref}",
+    )
+    _check_entity_entry(by_type["licence"], evidence.licence, "software_id", inputs.software_ref)
+
+
+def validate_retrieval_ledger(
+    request: BusinessRequest, evidence: FinanceEvidence | ItEvidence
+) -> None:
+    """Validate retrieval entries semantically against the trusted typed evidence.
+
+    Guards against a receipt whose retrieval ledger contradicts the actual typed
+    records (e.g. claiming a present record is ABSENT, or a different record was
+    RETRIEVED). Legitimate negative evidence (FIN-004 missing PO, IT-004 missing
+    approval) is preserved; incomplete retrieval is distinguished from absence.
+    Raises ``EvidenceIntegrityError`` on any inconsistency.
+    """
+    if isinstance(evidence, FinanceEvidence):
+        _validate_finance_retrieval(request, evidence)
+    else:
+        _validate_it_retrieval(request, evidence)
+
+
 # --------------------------------------------------------------------------- #
 # Policy catalogue (labels, references, version metadata)
 # --------------------------------------------------------------------------- #
@@ -118,7 +237,11 @@ class PolicyCatalogue:
 
     def __init__(self, data_dir: Path | None = None) -> None:
         directory = data_dir or config.data_dir()
-        raw = json.loads((directory / config.POLICIES_FILE).read_text(encoding="utf-8"))
+        # Hash the exact bytes we parse, and retain the hash, so the content
+        # identifier is bound to this loaded snapshot (not a re-read of the file).
+        raw_bytes = (directory / config.POLICIES_FILE).read_bytes()
+        self._content_hash = config.content_hash([(config.POLICIES_FILE, raw_bytes)])
+        raw = json.loads(raw_bytes)
         self._by_workflow: dict[Workflow, dict] = {
             Workflow.FINANCE: raw["finance"],
             Workflow.IT: raw["it"],
@@ -129,6 +252,11 @@ class PolicyCatalogue:
             meta = {c["check_id"]: c for c in block["checks"]}
             self._check_meta[workflow] = meta
             self._check_order[workflow] = tuple(c["check_id"] for c in block["checks"])
+
+    @property
+    def content_hash(self) -> str:
+        """Content hash of the policy definitions this catalogue was built from."""
+        return self._content_hash
 
     def policy_id(self, workflow: Workflow) -> str:
         return self._by_workflow[workflow]["policy_id"]
@@ -149,6 +277,21 @@ class PolicyCatalogue:
 @lru_cache(maxsize=1)
 def default_catalogue() -> PolicyCatalogue:
     return PolicyCatalogue()
+
+
+class Snapshot(Protocol):
+    """One authoritative source of the data + policy used to build/verify a receipt.
+
+    A single object owns the policy catalogue and the fixture content hash, so the
+    policy actually evaluated and the version identifiers stamped always describe
+    the same loaded snapshot. ``FixtureRepository`` satisfies this structurally.
+    """
+
+    @property
+    def catalogue(self) -> PolicyCatalogue: ...
+
+    @property
+    def fixture_version(self) -> str: ...
 
 
 # --------------------------------------------------------------------------- #
@@ -689,35 +832,39 @@ def verify_receipt(
     receipt: DecisionReceipt,
     request: BusinessRequest,
     evidence: FinanceEvidence | ItEvidence,
-    *,
-    catalogue: PolicyCatalogue | None = None,
-    data_dir: Path | None = None,
+    snapshot: Snapshot,
 ) -> VerificationStatus:
     """Authoritatively verify a receipt by recomputing from trusted context.
 
-    The receipt's own check statuses, coverage and allowed outcome are NOT
-    trusted. Instead the canonical evaluation is recomputed from the trusted
-    ``request`` + ``evidence`` (+ policy catalogue), and the receipt must match
-    it exactly: the mandatory check set and statuses, coverage, allowed outcome,
-    policy metadata, version hashes and evidence references. The proposed action
-    must equal the recomputed allowed outcome and be a permitted workflow action.
+    The receipt's own check statuses, coverage, allowed outcome and version
+    identifiers are NOT trusted. The canonical evaluation is recomputed from the
+    trusted ``request`` + ``evidence`` using the ``snapshot``'s policy catalogue,
+    and the receipt must match it exactly: the mandatory check set and statuses,
+    coverage, allowed outcome, policy metadata, and the snapshot's content hashes.
+    The retrieval ledger must be consistent with the typed evidence, the receipt's
+    evidence must equal that ledger, and the proposed action must equal the
+    recomputed allowed outcome.
 
-    "Verified" does not mean every check passed — a correct escalation verifies.
+    Version identifiers are compared against the SAME snapshot that supplied the
+    policy evaluation, so a receipt stamped from an unrelated directory or a stale
+    path-based hash cannot verify. "Verified" does not mean every check passed —
+    a correct escalation verifies.
 
-    This is deterministic *domain* verification only. It does NOT establish that
-    a genuine agent run produced the evidence or that mandatory tools were
-    actually invoked; that retrieval-ledger provenance is a Phase 3 responsibility
-    (see docs/HANDOVER.md).
+    This is deterministic *domain* verification only. It does NOT establish that a
+    genuine agent run produced the evidence or that mandatory tools were actually
+    invoked; that is a Phase 3 responsibility (see docs/HANDOVER.md).
     """
-    catalogue = catalogue or default_catalogue()
+    catalogue = snapshot.catalogue
 
     # Reject mismatched request / receipt / evidence objects.
     if receipt.request_id != request.request_id or receipt.workflow != request.workflow:
         return VerificationStatus.REJECTED
 
-    # Recompute the authoritative evaluation; bad or mismatched evidence rejects.
+    # Recompute the authoritative evaluation and validate the retrieval ledger;
+    # bad, mismatched or contradictory evidence rejects.
     try:
         authoritative = evaluate(request, evidence, catalogue)
+        validate_retrieval_ledger(request, evidence)
     except (EvidenceIntegrityError, TypeError):
         return VerificationStatus.REJECTED
 
@@ -731,12 +878,12 @@ def verify_receipt(
     if receipt.allowed_outcome != authoritative.allowed_outcome:
         return VerificationStatus.REJECTED
 
-    # Policy identity, semantic version, content hash and fixture snapshot.
+    # Policy identity, semantic version, and the snapshot's content hashes.
     if (
         receipt.policy_id != authoritative.policy_id
         or receipt.policy_version != authoritative.policy_version
-        or receipt.policy_content_hash != config.policy_version(data_dir)
-        or receipt.fixture_version != config.fixture_version(data_dir)
+        or receipt.policy_content_hash != catalogue.content_hash
+        or receipt.fixture_version != snapshot.fixture_version
     ):
         return VerificationStatus.REJECTED
 
@@ -757,22 +904,23 @@ def verify_receipt(
 def build_receipt(
     request: BusinessRequest,
     evidence: FinanceEvidence | ItEvidence,
+    snapshot: Snapshot,
     *,
-    catalogue: PolicyCatalogue | None = None,
     run_id: str | None = None,
     proposed_action: Outcome | None = None,
     summary: str | None = None,
     communication_draft: str | None = None,
-    data_dir: Path | None = None,
 ) -> DecisionReceipt:
-    """Assemble a Decision Receipt authoritatively from trusted context.
+    """Assemble a Decision Receipt authoritatively from a single trusted snapshot.
 
-    The deterministic evaluation is recomputed here (not trusted from a caller),
-    so a receipt can only ever embed the canonical checks, coverage and outcome.
-    Version identifiers describe the snapshot of data/policy actually used.
+    The policy evaluation, the policy content hash and the fixture hash all come
+    from the one ``snapshot``, so the policy actually evaluated and the version
+    identifiers stamped always describe the same loaded data. The retrieval ledger
+    is validated before construction.
     """
-    catalogue = catalogue or default_catalogue()
+    catalogue = snapshot.catalogue
     evaluation = evaluate(request, evidence, catalogue)
+    validate_retrieval_ledger(request, evidence)
     receipt = DecisionReceipt(
         request_id=request.request_id,
         workflow=request.workflow,
@@ -786,8 +934,8 @@ def build_receipt(
         communication_draft=communication_draft,
         policy_id=evaluation.policy_id,
         policy_version=evaluation.policy_version,
-        policy_content_hash=config.policy_version(data_dir),
-        fixture_version=config.fixture_version(data_dir),
+        policy_content_hash=catalogue.content_hash,
+        fixture_version=snapshot.fixture_version,
     )
-    status = verify_receipt(receipt, request, evidence, catalogue=catalogue, data_dir=data_dir)
+    status = verify_receipt(receipt, request, evidence, snapshot)
     return receipt.model_copy(update={"verification_status": status})

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from functools import lru_cache
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -71,23 +71,17 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     )
 
 
-def _hash_files(directory: Path, names: tuple[str, ...]) -> str:
+def content_hash(parts: Iterable[tuple[str, bytes]]) -> str:
+    """Short, stable hash of named byte contents that were *actually loaded*.
+
+    Callers pass the exact bytes they parsed (never a path to re-read later), so
+    the resulting identifier describes the real snapshot and cannot go stale if
+    the underlying file changes afterwards.
+    """
     digest = hashlib.sha256()
-    for name in names:
+    for name, data in parts:
         digest.update(name.encode("utf-8"))
         digest.update(b"\0")
-        digest.update((directory / name).read_bytes())
+        digest.update(data)
         digest.update(b"\0")
     return digest.hexdigest()[:16]
-
-
-@lru_cache(maxsize=8)
-def fixture_version(directory: Path | None = None) -> str:
-    """Short, stable hash of the agent-visible fixture files."""
-    return _hash_files(directory or data_dir(), FIXTURE_FILES)
-
-
-@lru_cache(maxsize=8)
-def policy_version(directory: Path | None = None) -> str:
-    """Short, stable hash of the policy definition file."""
-    return _hash_files(directory or data_dir(), (POLICIES_FILE,))
