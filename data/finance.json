@@ -1,0 +1,16 @@
+{
+  "suppliers": [
+    { "supplier_id": "SUP-014", "name": "Harbington Supplies", "status": "active" },
+    { "supplier_id": "SUP-022", "name": "Northwind Logistics", "status": "active" },
+    { "supplier_id": "SUP-031", "name": "Delta Office Group", "status": "active" },
+    { "supplier_id": "SUP-045", "name": "Vantage Facilities", "status": "active" }
+  ],
+  "purchase_orders": [
+    { "purchase_order_id": "PO-2081", "supplier_id": "SUP-014", "amount_minor": 420000, "currency": "AUD" },
+    { "purchase_order_id": "PO-2090", "supplier_id": "SUP-022", "amount_minor": 312000, "currency": "AUD" },
+    { "purchase_order_id": "PO-2102", "supplier_id": "SUP-031", "amount_minor": 760000, "currency": "AUD" }
+  ],
+  "invoice_history": [
+    { "invoice_id": "INV-1088", "supplier_id": "SUP-022", "amount_minor": 312000, "currency": "AUD", "status": "paid" }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "employees": [
+    { "employee_id": "EMP-101", "name": "Priya Nair", "status": "active", "role": "Engineering", "manager_id": "EMP-900" },
+    { "employee_id": "EMP-102", "name": "Tom Beckett", "status": "active", "role": "Sales", "manager_id": "EMP-901" },
+    { "employee_id": "EMP-103", "name": "Sara Lopez", "status": "active", "role": "Marketing", "manager_id": "EMP-902" },
+    { "employee_id": "EMP-104", "name": "Alex Monroe", "status": "active", "role": "Engineering", "manager_id": "EMP-900" }
+  ],
+  "software_catalogue": [
+    { "software_id": "SW-010", "name": "IntelliJ IDEA", "approved": true, "eligible_roles": ["Engineering"] },
+    { "software_id": "SW-020", "name": "Salesforce Seat", "approved": true, "eligible_roles": ["Sales"] },
+    { "software_id": "SW-040", "name": "Datadog Monitoring", "approved": true, "eligible_roles": ["Engineering", "DevOps"] }
+  ],
+  "manager_approvals": [
+    { "employee_id": "EMP-101", "software_id": "SW-010", "approved_by": "EMP-900", "status": "approved" },
+    { "employee_id": "EMP-102", "software_id": "SW-020", "approved_by": "EMP-901", "status": "approved" },
+    { "employee_id": "EMP-103", "software_id": "SW-010", "approved_by": "EMP-902", "status": "approved" }
+  ],
+  "licences": [
+    { "software_id": "SW-010", "total_seats": 10, "used_seats": 3 },
+    { "software_id": "SW-020", "total_seats": 5, "used_seats": 5 },
+    { "software_id": "SW-040", "total_seats": 8, "used_seats": 2 }
+  ]
+}

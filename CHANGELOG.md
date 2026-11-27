@@ -1,5 +1,22 @@
 # Changelog
 ## Unreleased
+### Phase 2 — Domain and data layer
+- Added strict Pydantic v2 domain models (`veylattice/models.py`): workflow/state/check/outcome enums, immutable (`frozen`, `extra="forbid"`) business records, request models with trusted case inputs vs untrusted text, evidence bundles, typed check records, coverage, policy evaluation and the Decision Receipt. Money is integer minor units throughout.
+- Added synthetic fixtures (`data/`): eight NEW requests (`requests.json`), finance records (`finance.json`), identity records (`identity.json`), fictional policies with stable check IDs (`policies.json`), and the independently authored evaluation-only oracle (`expected_results.json`).
+- Added request-scoped repository (`veylattice/repository.py`): immutable fixture loading, `get_entity`/`get_related_records` scoped access (cross-case and invented references denied via `ScopeError`), negative-lookup evidence, full case-evidence collection, and SQLite schema + persistence foundations (connections with foreign keys enforced, schema creation, request seeding).
+- Added deterministic policy engines (`veylattice/policies.py`): finance and IT checks with pass/fail/blocked semantics, documented outcome precedence, policy catalogue metadata, Decision Receipt assembly and structural verification (`verify_receipt`).
+- Added config/path/version helpers (`veylattice/config.py`) and the isolated expected-results loader (`veylattice/evaluation.py`).
+- Added tests (`tests/test_models.py`, `test_repository.py`, `test_policies.py`): all eight scenarios vs the independent oracle, precedence and edge cases (inactive supplier, currency mismatch, wrong PO owner, duplicate precedence, blocked dependencies, inactive employee, unknown software, missing licence, approval-before-licence), scoped-access denial, prompt-injection non-interference, receipt verification states, and SQLite constraint/restart integrity.
+
+#### Phase 2 finalisation (targeted integrity review)
+- Strict scalar validation: money, licence counts, boolean flags and identifiers now use `strict=True` so wrong types (e.g. `True`/`"485000"`) can no longer be silently coerced into business values; enum parsing and list→tuple conversion remain lax for JSON loading.
+- Manager-approval integrity: an approval counts only if it matches the requesting employee and software **and** comes from the employee's authorised manager (`approved_by == employee.manager_id`); missing manager identity is treated conservatively as unverifiable.
+- Evidence integrity: `RetrievalEvidence` now carries an `EvidenceStatus` (retrieved / absent / no_reference / not_requested) so the domain distinguishes a found record, an empty lookup, a missing reference, and (reserved for Phase 3) a lookup never attempted. Fixture loading now rejects duplicate identifiers and references outside a case's own scope (`DataIntegrityError`).
+- Decision Receipt verification hardened: `verify_receipt` now rejects internally inconsistent receipts (mismatched coverage counters, duplicate/missing check identities) and documents that structural verification does not establish genuine agent execution or evidence provenance (deferred to Phase 3).
+- Version tracking: receipts now record `policy_content_hash` alongside the semantic `policy_version` and `fixture_version`; the config `mode` is constrained to `sample`/`replay`/`live`.
+- Added `docs/HANDOVER.md` (persistent development handover for the next session).
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` all pass; `uv run pytest -q` = 70 passed; all eight canonical scenarios still match the independent oracle. No dependencies added; frozen planning documents unchanged.
+
 ### Phase 1 — Foundation and documentation
 - Added `pyproject.toml` defining the project (Python 3.13, hatchling), runtime dependencies (streamlit, anthropic, pydantic, python-dotenv), the `dev` group (pytest, ruff), and Ruff/pytest configuration.
 - Generated `uv.lock` via `uv sync`.

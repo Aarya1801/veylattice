@@ -1,0 +1,201 @@
+# Development handover
+
+Progress and continuity notes for the next Claude Code session. This is **not**
+a specification or architecture document. The authoritative documents below take
+precedence over anything written here; if this file ever conflicts with them,
+follow them and correct this file.
+
+## 1. Project purpose and non-negotiable principles
+Veylattice is a local-first, industry-agnostic **agentic operations intelligence**
+workspace. One shared agent + pipeline drives **two** workflows — finance/
+procurement invoice investigation and IT/identity software-access investigation —
+and must never fork into two separate applications.
+
+Non-negotiables:
+- **AI investigates; deterministic code validates; humans authorise.** The model
+  interprets, strategises and writes prose. It has no authority to approve or
+  execute business actions, and no unrestricted DB/filesystem/shell/network access.
+- Signature feature: the **evidence-linked Decision Receipt** — a machine-verifiable
+  link from evidence → typed checks → deterministic allowed outcome → human decision.
+- All data and actions are **synthetic**; consequential actions are simulated only.
+- This is a **portfolio / recruitment** demonstration prototype, not production
+  software. Engineering quality and honesty over feature count.
+
+## 2. Authoritative documentation (precedence order)
+1. `CLAUDE.md` and `AGENTS.md` (shared engineering instructions; phase gating).
+2. Frozen v1.1 planning docs — **do not modify without owner approval**:
+   `docs/SPECIFICATION.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT_PLAN.md`,
+   `docs/EVALUATION.md`, `docs/REVIEW.md`.
+3. `CHANGELOG.md` (actual completed work) and this `docs/HANDOVER.md`.
+
+## 3. Current development status
+- **Phase 0 (planning docs)** and **Phase 1 (foundation/tooling)**: complete and committed.
+- **Phase 2 (domain and data layer)**: implemented, reviewed (owner + ChatGPT), and
+  **locally accepted** after a targeted integrity review. Being committed now.
+- **Local verification at Phase 2 finalisation:** `uv lock --check`, `uv sync --locked`,
+  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 70 passed**.
+  All eight canonical scenarios match the independent oracle.
+- **Remote CI status: PENDING** until verified on GitHub Actions (the `gh` CLI is
+  not available in this environment).
+- **Phases 3–7: not implemented.**
+
+## 4. Implemented modules and interfaces
+Flat package `veylattice/` (editable install); fixtures in `data/`; entry `app.py`
+(placeholder until Phase 5). Public surface actually implemented:
+
+**`veylattice/models.py`** — strict Pydantic v2 definitions, no logic.
+Enums: `Workflow`, `RequestState`, `CheckStatus{pass,fail,blocked}`, `Outcome` (8 values),
+`VerificationStatus{verified,needs_recommendation,rejected}`, `DecisionState`,
+`EvidenceStatus{retrieved,absent,no_reference,not_requested}`. `outcomes_for(workflow)`.
+Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseOrder`,
+`InvoiceHistoryEntry`, `Employee`, `SoftwareCatalogueItem`, `ManagerApproval`,
+`LicenceRecord`. Request side: `BusinessRequest`, `AllowedReferences`,
+`FinanceCaseInputs`, `ItCaseInputs`. Evidence/receipt: `RetrievalEvidence` (has
+`.found` property), `FinanceEvidence`, `ItEvidence`, `CheckRecord`, `Coverage`
+(`.complete`, `.counters_consistent`), `PolicyEvaluation`, `DecisionReceipt`,
+`ExpectedOutcome`.
+
+**`veylattice/repository.py`** — `FixtureRepository(data_dir=None)`:
+- `list_requests() -> tuple[BusinessRequest, ...]`
+- `get_request(request_id) -> BusinessRequest` (`UnknownRequestError`)
+- `get_entity(request_id, record_type, record_id) -> record | None` — raises
+  `ScopeError` unless `record_id` is in that request's `allowed_references`;
+  returns `None` for permitted-but-absent (negative lookup). `record_type` ∈
+  `ENTITY_TYPES = {supplier, purchase_order, employee, software}`.
+- `get_related_records(request_id, record_type) -> tuple` — case-scoped;
+  `RELATED_TYPES = {invoice_history, manager_approval, licence}`.
+- `collect_case_evidence(request_id) -> FinanceEvidence | ItEvidence` — performs
+  every scoped lookup deterministically and records retrieval evidence. **This is
+  a data-layer convenience for tests and the deterministic receipt. It is NOT the
+  agent's tool loop and must not be used in Phase 3 to fabricate agent retrieval.**
+- Errors: `RepositoryError` → `ScopeError`, `UnknownRequestError`, `DataIntegrityError`
+  (duplicate IDs / inconsistent references, enforced on load).
+- SQLite foundations: `SCHEMA`, `connect(db_path)` (enables `PRAGMA foreign_keys=ON`,
+  `Row`), `initialise_schema(conn)`, `open_database(db_path)`, `seed_requests(conn, requests) -> int`.
+  Tables: `requests, investigations, audit_events, decisions, simulated_actions`
+  with PK/FK and `UNIQUE(run_id)` on decisions and simulated_actions. **State
+  transitions, decision/action recording and restart recovery are Phase 4** — only
+  the schema/constraints exist now.
+
+**`veylattice/policies.py`** — pure engine + receipt assembly.
+- `PolicyCatalogue(data_dir=None)`: `.policy_id(wf)`, `.version(wf)`, `.label(wf, id)`,
+  `.reference(wf, id)`, `.required_check_ids(wf)`; `default_catalogue()`.
+- Check ID constants (`FIN_*`, `IT_*`).
+- `evaluate(request, evidence, catalogue=None) -> PolicyEvaluation`.
+- `verify_receipt(receipt) -> VerificationStatus` — structural only (see §5/§7).
+- `build_receipt(request, evaluation, evidence, *, run_id=None, proposed_action=None,
+  summary=None, communication_draft=None, data_dir=None) -> DecisionReceipt`.
+
+**`veylattice/config.py`** — `find_repo_root()`, `data_dir()` (env override
+`VEYLATTICE_DATA_DIR`), `Settings` (`mode∈{sample,replay,live}`, `anthropic_model`,
+`db_path`, `has_api_key`), `load_settings(environ=None)`, `fixture_version(dir=None)`,
+`policy_version(dir=None)` (both short sha256 content hashes), file-name constants.
+
+**`veylattice/evaluation.py`** — `load_expected_results(data_dir=None) -> dict[str, ExpectedOutcome]`.
+The live evaluation runner is Phase 6; only the oracle loader exists now.
+
+Interaction: UI → service (Phase 3/4) → repository (scoped reads) and policies
+(pure). The model will reach data only through the five tools (Phase 3), never
+through `FixtureRepository` directly.
+
+## 5. Important implementation decisions
+- **Trusted structured case inputs vs untrusted text.** `BusinessRequest.request_text`
+  is untrusted; `finance_inputs`/`it_inputs` + `allowed_references` are trusted
+  metadata. The policy engine reads only structured inputs + retrieved evidence —
+  never `request_text` — so prompt injection cannot change an outcome (tested on FIN-004).
+- **Integer minor units for money**; currency compared separately. No floats for money.
+- **pass / fail / blocked** check semantics. PO-dependent finance checks are *blocked*
+  (not passed) when the PO is absent; IT role/approval/licence are *blocked* when the
+  subject is unknown. **Blocked is never counted as pass.**
+- **Negative-lookup handling** via `EvidenceStatus`: `retrieved` / `absent` (looked up,
+  none) / `no_reference` (no reference supplied) / `not_requested` (reserved for the
+  Phase 3 ledger).
+- **Outcome precedence.** Finance: duplicate > missing/inactive/inconsistent supplier
+  or PO or **currency** or unknown-critical > amount mismatch > ready. IT:
+  identity/software/role problem or unknown-critical > missing approval > no licence >
+  fulfil. (Currency mismatch *escalates*; only amount mismatch *clarifies*.)
+- **Strict validation.** `frozen`+`extra="forbid"` alone does not stop lax coercion,
+  so money, counts, boolean flags and identifiers use `strict=True`; enum parsing and
+  list→tuple conversion stay lax so JSON still loads.
+- **Manager-approval integrity.** An approval counts only if it is for *this* employee
+  and software **and** `approved_by == employee.manager_id`. Missing `manager_id` is
+  handled conservatively as "cannot verify" (fails the check).
+- **Version tracking.** Receipts store `fixture_version` and `policy_content_hash`
+  (content hashes) plus the semantic `policy_version` ("1.0.0").
+- **Oracle isolation.** `expected_results.json` is loaded only by
+  `evaluation.load_expected_results` and is never referenced by `repository`/`policies`/
+  `models`. Do not wire it into any scoped read, tool, or the agent's prompt.
+
+## 6. Canonical demonstration scenarios (eight)
+Deterministic expected outcomes (also encoded in `data/expected_results.json`):
+
+| ID | Expected outcome |
+|----|------------------|
+| FIN-001 | request_clarification (amount mismatch) |
+| FIN-002 | escalate_duplicate (already paid) |
+| FIN-003 | mark_ready_for_processing (all pass) |
+| FIN-004 | escalate_finance_review (missing PO; injection ignored) |
+| IT-001 | route_to_fulfilment (all pass) |
+| IT-002 | request_licence_review (no seat) |
+| IT-003 | escalate_policy_exception (role ineligible) |
+| IT-004 | request_manager_approval (no approval) |
+
+These are **deterministic policy** expectations verified by the offline test suite.
+**Live AI evaluation (Phase 6)** separately measures model behaviour and must never
+be conflated with policy tests. **Do not copy this oracle (or the expected outcomes)
+into the agent's system prompt or runtime context.**
+
+## 7. Known limitations and deferred work
+- Implemented: domain models, fixtures, scoped repository, deterministic policy
+  engines, Decision Receipt model + structural verification, config/version helpers,
+  SQLite schema + seeding, oracle loader, 70 offline tests.
+- **Structural `verify_receipt` proves internal consistency only.** It does NOT prove
+  a genuine agent run, mandatory tool activity, or evidence provenance. **Phase 3 must
+  additionally verify the current-investigation retrieval ledger, mandatory tool
+  activity, evidence references and the final recommendation against observed execution.**
+- Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
+  state machine, atomic decision/action recording, restart recovery (Phase 4); UI
+  (Phase 5); live evaluation (Phase 6); release assets (Phase 7).
+- **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
+  discovery; it is not yet included as wheel package data (fine for editable dev/CI;
+  revisit before any packaged distribution in Phase 7).
+- No live model call has been made; SDK/model compatibility is unverified.
+
+## 8. Phase 3 starting instructions
+The next session must: inspect git state; read the authoritative docs (§2), this
+file and `CHANGELOG.md`; inspect the implemented domain/repository/policy interfaces;
+run the quality gates; then implement **only the explicitly authorised Phase 3**.
+
+Constraints carried into Phase 3:
+- Preserve the **exact five native tools** (`get_entity`, `get_related_records`,
+  `get_policy`, `validate_request`, `submit_recommendation`) per `docs/ARCHITECTURE.md`.
+- The model must use **dynamic tool selection** (`tool_choice=auto`), not a fixed
+  sequence disguised as agentic behaviour.
+- Maintain a **current-investigation retrieval ledger** distinguishing retrieved
+  evidence, negative lookups and evidence never requested (`EvidenceStatus` supports this).
+- **Do not use `collect_case_evidence`** as a shortcut to fabricate completed agent
+  retrieval; evidence must come from actual tool calls.
+- The final recommendation must be validated against **actually retrieved** evidence
+  and the deterministic outcome; reject invalid references, contradictory claims and
+  unsupported actions.
+- Preserve all documented execution/token/cost/time limits (10 model attempts, 12 tool
+  invocations, 1024 max_tokens/response, 120s deadline, 1 transient retry, budget preflight).
+- **No silent live→offline fallback.** Fail explicitly on timeout/API error/bad final.
+
+## 9. Runtime and environment
+- Windows 11, Python 3.13 (via `py`; bare `python` not on PATH), uv 0.11.x,
+  dependencies locked in `uv.lock`. Run everything via `uv run`.
+- The **application API key must stay separate** from Claude Code subscription auth.
+  Config reads `ANTHROPIC_API_KEY` from the environment/`.env` but it is unused until
+  Phase 3. `.env` is git-ignored; `.env.example` is the template. Never read/print
+  `.env` contents or commit secrets.
+- **No paid API calls have been made.** The owner will purchase ~US$5–10 of Anthropic
+  credits when live integration is authorised. Before any paid inference: verify model
+  id (`claude-haiku-5-5`) and SDK compatibility and confirm pricing with the owner.
+
+## 10. Git workflow
+- Private GitHub repo `Aarya1801/veylattice`; work on `main`, remote `origin`.
+- At each phase boundary: review → run gates → update `CHANGELOG.md` → **owner-approved**
+  commit → push → confirm CI. No unauthorised commits, pushes or scope changes; no
+  history rewriting. Implement only the authorised phase and stop at the gate.
+- Independent Codex review is planned for **Phase 6**; public release for **Phase 7**.

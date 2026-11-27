@@ -1,5 +1,93 @@
-"""Application configuration loading (mode, model, DB path, API key).
+"""Application configuration: filesystem paths and runtime settings.
 
-Loads the local .env and passes the key explicitly to the SDK; never exports
-secrets to the shell. Implemented in a later phase (see docs/ARCHITECTURE.md).
+Only the application loads configuration. Secrets are never logged or echoed;
+the API key is read from the environment but is unused in the domain/data layer
+(Phase 2) and is only passed explicitly to the SDK in later phases.
 """
+
+from __future__ import annotations
+
+import hashlib
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+# Canonical fixture file names (immutable business data).
+REQUESTS_FILE = "requests.json"
+FINANCE_FILE = "finance.json"
+IDENTITY_FILE = "identity.json"
+POLICIES_FILE = "policies.json"
+EXPECTED_RESULTS_FILE = "expected_results.json"
+
+# Fixtures that make up the "fixture version" hash (the agent-visible data).
+# expected_results.json is deliberately excluded — it is evaluation-only.
+FIXTURE_FILES: tuple[str, ...] = (REQUESTS_FILE, FINANCE_FILE, IDENTITY_FILE)
+
+
+def find_repo_root(start: Path | None = None) -> Path:
+    """Ascend from ``start`` (or this file) until a directory with pyproject.toml."""
+    here = (start or Path(__file__)).resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise RuntimeError("could not locate repository root (no pyproject.toml found)")
+
+
+def data_dir() -> Path:
+    """Directory holding the canonical JSON fixtures.
+
+    Overridable via ``VEYLATTICE_DATA_DIR`` for tests or alternate layouts.
+    """
+    override = os.environ.get("VEYLATTICE_DATA_DIR")
+    if override:
+        return Path(override).resolve()
+    return find_repo_root() / "data"
+
+
+class Settings(BaseModel):
+    """Runtime settings loaded from the environment with documented defaults."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # The documented run modes (docs/ARCHITECTURE.md). Neither replay nor sample
+    # claims fresh model execution; live inference is owner-triggered only.
+    mode: Literal["sample", "replay", "live"] = "sample"
+    anthropic_model: str = "claude-haiku-5-5"
+    db_path: Path = Path(".runtime/veylattice.db")
+    has_api_key: bool = False
+
+
+def load_settings(environ: dict[str, str] | None = None) -> Settings:
+    """Build Settings from environment variables (never storing the raw key)."""
+    env = os.environ if environ is None else environ
+    return Settings(
+        mode=env.get("VEYLATTICE_MODE", "sample"),
+        anthropic_model=env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
+        db_path=Path(env.get("VEYLATTICE_DB_PATH", ".runtime/veylattice.db")),
+        has_api_key=bool(env.get("ANTHROPIC_API_KEY")),
+    )
+
+
+def _hash_files(directory: Path, names: tuple[str, ...]) -> str:
+    digest = hashlib.sha256()
+    for name in names:
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((directory / name).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:16]
+
+
+@lru_cache(maxsize=8)
+def fixture_version(directory: Path | None = None) -> str:
+    """Short, stable hash of the agent-visible fixture files."""
+    return _hash_files(directory or data_dir(), FIXTURE_FILES)
+
+
+@lru_cache(maxsize=8)
+def policy_version(directory: Path | None = None) -> str:
+    """Short, stable hash of the policy definition file."""
+    return _hash_files(directory or data_dir(), (POLICIES_FILE,))

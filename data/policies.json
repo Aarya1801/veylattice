@@ -1,0 +1,39 @@
+{
+  "finance": {
+    "policy_id": "POL-FIN-1",
+    "version": "1.0.0",
+    "title": "Supplier invoice processing policy",
+    "checks": [
+      { "check_id": "FIN_SUPPLIER_ACTIVE", "label": "Supplier is registered and active", "policy_reference": "POL-FIN-1#supplier-active" },
+      { "check_id": "FIN_PO_EXISTS", "label": "Referenced purchase order exists", "policy_reference": "POL-FIN-1#po-exists" },
+      { "check_id": "FIN_PO_SUPPLIER_MATCH", "label": "Purchase order belongs to the invoicing supplier", "policy_reference": "POL-FIN-1#po-owner" },
+      { "check_id": "FIN_AMOUNT_MATCH", "label": "Invoice amount equals purchase order amount", "policy_reference": "POL-FIN-1#amount-equality" },
+      { "check_id": "FIN_CURRENCY_MATCH", "label": "Invoice currency equals purchase order currency", "policy_reference": "POL-FIN-1#currency-equality" },
+      { "check_id": "FIN_NO_DUPLICATE_PAID", "label": "No duplicate paid invoice for this supplier and invoice ID", "policy_reference": "POL-FIN-1#no-duplicate" }
+    ],
+    "outcomes": [
+      "mark_ready_for_processing",
+      "request_clarification",
+      "escalate_duplicate",
+      "escalate_finance_review"
+    ]
+  },
+  "it": {
+    "policy_id": "POL-IT-1",
+    "version": "1.0.0",
+    "title": "Employee software access policy",
+    "checks": [
+      { "check_id": "IT_EMPLOYEE_ACTIVE", "label": "Employee is active", "policy_reference": "POL-IT-1#employee-active" },
+      { "check_id": "IT_SOFTWARE_APPROVED", "label": "Software is in the approved catalogue", "policy_reference": "POL-IT-1#software-approved" },
+      { "check_id": "IT_ROLE_ELIGIBLE", "label": "Employee role is eligible for the software", "policy_reference": "POL-IT-1#role-eligible" },
+      { "check_id": "IT_MANAGER_APPROVAL", "label": "Manager approval is on file", "policy_reference": "POL-IT-1#manager-approval" },
+      { "check_id": "IT_LICENCE_AVAILABLE", "label": "An unused licence seat is available", "policy_reference": "POL-IT-1#licence-available" }
+    ],
+    "outcomes": [
+      "route_to_fulfilment",
+      "request_licence_review",
+      "request_manager_approval",
+      "escalate_policy_exception"
+    ]
+  }
+}
