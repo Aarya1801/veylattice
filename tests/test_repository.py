@@ -7,17 +7,27 @@ import sqlite3
 import pytest
 
 from veylattice import config
-from veylattice.models import EvidenceStatus, FinanceEvidence, ItEvidence, Supplier
+from veylattice.models import (
+    AllowedReferences,
+    EvidenceStatus,
+    FinanceEvidence,
+    ItEvidence,
+    Supplier,
+)
 from veylattice.repository import (
     DataIntegrityError,
     FixtureRepository,
     ScopeError,
     UnknownRequestError,
     _unique_index,
+    authoritative_scope,
+    connect,
     initialise_schema,
     open_database,
     seed_requests,
 )
+
+TS = "2026-01-01T00:00:00+00:00"
 
 FIXTURE_FILES = (
     config.REQUESTS_FILE,
@@ -154,6 +164,62 @@ def test_no_reference_evidence_when_po_absent_from_request(tmp_path) -> None:
     assert po_ev.found is False
 
 
+def test_duplicate_oracle_entry_rejected(tmp_path) -> None:
+    # Codex P2/low-priority integrity: duplicate expected-results entries.
+    from veylattice.evaluation import DuplicateOracleEntryError, load_expected_results
+
+    _copy_fixtures(tmp_path)
+    oracle = json.loads((tmp_path / config.EXPECTED_RESULTS_FILE).read_text(encoding="utf-8"))
+    oracle["expected"].append(dict(oracle["expected"][0]))  # duplicate request_id
+    (tmp_path / config.EXPECTED_RESULTS_FILE).write_text(json.dumps(oracle), encoding="utf-8")
+    with pytest.raises(DuplicateOracleEntryError):
+        load_expected_results(tmp_path)
+
+
+# -- authoritative request scope (Codex P1 #5) ----------------------------- #
+
+
+def test_authoritative_scope_matches_case_inputs(repo: FixtureRepository) -> None:
+    assert authoritative_scope(repo.get_request("FIN-001")) == AllowedReferences(
+        supplier=("SUP-014",), purchase_order=("PO-2081",)
+    )
+    assert authoritative_scope(repo.get_request("IT-001")) == AllowedReferences(
+        employee=("EMP-101",), software=("SW-010",)
+    )
+
+
+def test_cross_workflow_record_type_denied(repo: FixtureRepository) -> None:
+    # A finance case cannot reach IT record types, and vice versa.
+    with pytest.raises(ScopeError):
+        repo.get_entity("FIN-001", "employee", "EMP-101")
+    with pytest.raises(ScopeError):
+        repo.get_entity("IT-001", "supplier", "SUP-014")
+
+
+def test_inflated_allowlist_rejected_on_load(tmp_path) -> None:
+    # Adding another case's valid supplier ID to FIN-001's allowlist must be
+    # rejected: the declared scope no longer matches the trusted case inputs.
+    _copy_fixtures(tmp_path)
+    requests = json.loads((tmp_path / config.REQUESTS_FILE).read_text(encoding="utf-8"))
+    for r in requests["requests"]:
+        if r["request_id"] == "FIN-001":
+            r["allowed_references"]["supplier"] = ["SUP-014", "SUP-022"]
+    (tmp_path / config.REQUESTS_FILE).write_text(json.dumps(requests), encoding="utf-8")
+    with pytest.raises(DataIntegrityError):
+        FixtureRepository(tmp_path)
+
+
+def test_cross_workflow_allowlist_rejected_on_load(tmp_path) -> None:
+    _copy_fixtures(tmp_path)
+    requests = json.loads((tmp_path / config.REQUESTS_FILE).read_text(encoding="utf-8"))
+    for r in requests["requests"]:
+        if r["request_id"] == "FIN-001":
+            r["allowed_references"]["employee"] = ["EMP-101"]  # wrong workflow type
+    (tmp_path / config.REQUESTS_FILE).write_text(json.dumps(requests), encoding="utf-8")
+    with pytest.raises(DataIntegrityError):
+        FixtureRepository(tmp_path)
+
+
 # -- persistence foundations ------------------------------------------------ #
 
 
@@ -238,5 +304,97 @@ def test_unique_decision_per_run() -> None:
                 VALUES ('run-1', 'FIN-001', 'rejected', NULL, '2026-01-01T00:00:01+00:00')
                 """
             )
+    finally:
+        conn.close()
+
+
+# -- relational alignment (Codex P1 #6) ------------------------------------ #
+
+
+def _conn_with_runs() -> sqlite3.Connection:
+    """In-memory DB seeded with two requests and two runs of FIN-001."""
+    conn = connect(":memory:")
+    initialise_schema(conn)
+    conn.executemany(
+        "INSERT INTO requests (request_id, workflow, subject, department, state, created_at) "
+        "VALUES (?, 'finance', 's', 'Finance', 'NEW', ?)",
+        [("FIN-001", TS), ("FIN-002", TS)],
+    )
+    conn.executemany(
+        "INSERT INTO investigations (run_id, request_id, status, started_at) VALUES (?, ?, 'X', ?)",
+        [("run-1", "FIN-001", TS), ("run-2", "FIN-001", TS)],
+    )
+    conn.commit()
+    return conn
+
+
+def test_decision_run_must_match_its_request() -> None:
+    conn = _conn_with_runs()
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            # run-1 belongs to FIN-001, not FIN-002.
+            conn.execute(
+                "INSERT INTO decisions (run_id, request_id, decision, outcome, decided_at) "
+                "VALUES ('run-1', 'FIN-002', 'approved', NULL, ?)",
+                (TS,),
+            )
+    finally:
+        conn.close()
+
+
+def test_audit_event_run_must_match_its_request() -> None:
+    conn = _conn_with_runs()
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO audit_events (run_id, request_id, event_type, created_at) "
+                "VALUES ('run-1', 'FIN-002', 'note', ?)",
+                (TS,),
+            )
+    finally:
+        conn.close()
+
+
+def test_simulated_action_decision_run_must_align() -> None:
+    conn = _conn_with_runs()
+    try:
+        cur = conn.execute(
+            "INSERT INTO decisions (run_id, request_id, decision, outcome, decided_at) "
+            "VALUES ('run-1', 'FIN-001', 'approved', NULL, ?)",
+            (TS,),
+        )
+        decision_id = cur.lastrowid
+        with pytest.raises(sqlite3.IntegrityError):
+            # Decision id belongs to run-1, but the action claims run-2.
+            conn.execute(
+                "INSERT INTO simulated_actions (decision_id, run_id, action_type, created_at) "
+                "VALUES (?, 'run-2', 'simulate', ?)",
+                (decision_id, TS),
+            )
+    finally:
+        conn.close()
+
+
+def test_valid_relationship_chain_is_accepted() -> None:
+    conn = _conn_with_runs()
+    try:
+        cur = conn.execute(
+            "INSERT INTO decisions (run_id, request_id, decision, outcome, decided_at) "
+            "VALUES ('run-1', 'FIN-001', 'approved', 'mark_ready_for_processing', ?)",
+            (TS,),
+        )
+        decision_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO simulated_actions (decision_id, run_id, action_type, created_at) "
+            "VALUES (?, 'run-1', 'simulate', ?)",
+            (decision_id, TS),
+        )
+        conn.execute(
+            "INSERT INTO audit_events (run_id, request_id, event_type, created_at) "
+            "VALUES ('run-1', 'FIN-001', 'decided', ?)",
+            (TS,),
+        )
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM simulated_actions").fetchone()[0] == 1
     finally:
         conn.close()

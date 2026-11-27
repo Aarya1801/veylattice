@@ -18,6 +18,10 @@ from . import config
 from .models import ExpectedOutcome
 
 
+class DuplicateOracleEntryError(Exception):
+    """Raised when the expected-results oracle contains duplicate request IDs."""
+
+
 def load_expected_results(data_dir: Path | None = None) -> dict[str, ExpectedOutcome]:
     """Load the evaluation-only expected outcomes, keyed by request ID."""
     directory = data_dir or config.data_dir()
@@ -25,5 +29,7 @@ def load_expected_results(data_dir: Path | None = None) -> dict[str, ExpectedOut
     results: dict[str, ExpectedOutcome] = {}
     for entry in raw["expected"]:
         expected = ExpectedOutcome(**entry)
+        if expected.request_id in results:
+            raise DuplicateOracleEntryError(f"duplicate oracle entry: {expected.request_id}")
         results[expected.request_id] = expected
     return results

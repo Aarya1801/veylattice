@@ -150,7 +150,30 @@ def test_retrieval_evidence_distinguishes_states() -> None:
     found = RetrievalEvidence(
         record_type="supplier", record_id="SUP-1", status=EvidenceStatus.RETRIEVED, source="x"
     )
+    not_requested = RetrievalEvidence(
+        record_type="supplier", record_id="SUP-2", status=EvidenceStatus.NOT_REQUESTED, source="x"
+    )
     assert found.found is True
     assert absent.found is False
     assert no_ref.found is False
     assert no_ref.record_id is None
+    # An empty lookup (ABSENT) is distinguishable from one never executed.
+    assert absent.status != not_requested.status
+
+
+@pytest.mark.parametrize(
+    "status", [EvidenceStatus.RETRIEVED, EvidenceStatus.ABSENT, EvidenceStatus.NOT_REQUESTED]
+)
+def test_evidence_requires_record_id(status) -> None:
+    with pytest.raises(ValidationError):
+        RetrievalEvidence(record_type="supplier", record_id=None, status=status, source="x")
+
+
+def test_no_reference_evidence_must_not_carry_record_id() -> None:
+    with pytest.raises(ValidationError):
+        RetrievalEvidence(
+            record_type="supplier",
+            record_id="SUP-1",
+            status=EvidenceStatus.NO_REFERENCE,
+            source="x",
+        )

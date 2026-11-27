@@ -30,13 +30,13 @@ Non-negotiables:
 
 ## 3. Current development status
 - **Phase 0 (planning docs)** and **Phase 1 (foundation/tooling)**: complete and committed.
-- **Phase 2 (domain and data layer)**: implemented, reviewed (owner + ChatGPT), and
-  **locally accepted** after a targeted integrity review. Being committed now.
-- **Local verification at Phase 2 finalisation:** `uv lock --check`, `uv sync --locked`,
-  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 70 passed**.
-  All eight canonical scenarios match the independent oracle.
-- **Remote CI status: PENDING** until verified on GitHub Actions (the `gh` CLI is
-  not available in this environment).
+- **Phase 2 (domain and data layer)**: implemented and committed (`2225a67`, CI green).
+  Independently reviewed by **OpenAI Codex** → FAIL (6×P1, 1×P2). Corrections applied
+  (see `docs/reviews/PHASE_2.md`); **a follow-up Codex re-review is PENDING** — do not
+  treat the corrections as independently verified.
+- **Local verification after corrections:** `uv lock --check`, `uv sync --locked`,
+  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 99 passed**.
+  All eight canonical scenarios still match the unchanged oracle.
 - **Phases 3–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -59,9 +59,13 @@ Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseO
 - `list_requests() -> tuple[BusinessRequest, ...]`
 - `get_request(request_id) -> BusinessRequest` (`UnknownRequestError`)
 - `get_entity(request_id, record_type, record_id) -> record | None` — raises
-  `ScopeError` unless `record_id` is in that request's `allowed_references`;
-  returns `None` for permitted-but-absent (negative lookup). `record_type` ∈
+  `ScopeError` unless `record_id` is in the **authoritative scope** derived from the
+  request's trusted case inputs (NOT the `allowed_references` field); returns `None`
+  for permitted-but-absent (negative lookup). `record_type` ∈
   `ENTITY_TYPES = {supplier, purchase_order, employee, software}`.
+- `authoritative_scope(request) -> AllowedReferences` — the exact minimal scope a
+  case may retrieve (own supplier/PO, or own employee/software). Fixtures whose
+  declared `allowed_references` differ are rejected on load (`DataIntegrityError`).
 - `get_related_records(request_id, record_type) -> tuple` — case-scoped;
   `RELATED_TYPES = {invoice_history, manager_approval, licence}`.
 - `collect_case_evidence(request_id) -> FinanceEvidence | ItEvidence` — performs
@@ -72,19 +76,27 @@ Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseO
   (duplicate IDs / inconsistent references, enforced on load).
 - SQLite foundations: `SCHEMA`, `connect(db_path)` (enables `PRAGMA foreign_keys=ON`,
   `Row`), `initialise_schema(conn)`, `open_database(db_path)`, `seed_requests(conn, requests) -> int`.
-  Tables: `requests, investigations, audit_events, decisions, simulated_actions`
-  with PK/FK and `UNIQUE(run_id)` on decisions and simulated_actions. **State
-  transitions, decision/action recording and restart recovery are Phase 4** — only
-  the schema/constraints exist now.
+  Tables: `requests, investigations, audit_events, decisions, simulated_actions`.
+  **Composite foreign keys** align run↔request (`decisions`, `audit_events`) and
+  decision↔run (`simulated_actions`); `UNIQUE(run_id)` on decisions/actions. Schema
+  uses `CREATE TABLE IF NOT EXISTS`, so new constraints apply to **newly created**
+  databases only — delete any stale local `.runtime/*.db` (nothing is auto-deleted;
+  no runtime DB is tracked). **State transitions, decision/action recording and
+  restart recovery are Phase 4** — only the schema/constraints exist now.
 
 **`veylattice/policies.py`** — pure engine + receipt assembly.
 - `PolicyCatalogue(data_dir=None)`: `.policy_id(wf)`, `.version(wf)`, `.label(wf, id)`,
   `.reference(wf, id)`, `.required_check_ids(wf)`; `default_catalogue()`.
-- Check ID constants (`FIN_*`, `IT_*`).
-- `evaluate(request, evidence, catalogue=None) -> PolicyEvaluation`.
-- `verify_receipt(receipt) -> VerificationStatus` — structural only (see §5/§7).
-- `build_receipt(request, evaluation, evidence, *, run_id=None, proposed_action=None,
-  summary=None, communication_draft=None, data_dir=None) -> DecisionReceipt`.
+- Check ID constants (`FIN_*`, `IT_*`); `EvidenceIntegrityError`.
+- `evaluate(request, evidence, catalogue=None) -> PolicyEvaluation` — validates
+  evidence identities against case inputs first (raises `EvidenceIntegrityError`).
+- `verify_receipt(receipt, request, evidence, *, catalogue=None, data_dir=None) -> VerificationStatus`
+  — **authoritative**: recomputes the canonical evaluation from trusted context and
+  requires the receipt to match exactly. The receipt's own values are NOT trusted,
+  and the stored `verification_status` is NOT trusted (always re-verify).
+- `build_receipt(request, evidence, *, catalogue=None, run_id=None, proposed_action=None,
+  summary=None, communication_draft=None, data_dir=None) -> DecisionReceipt` — recomputes
+  the evaluation itself; `DecisionReceipt` is `frozen`.
 
 **`veylattice/config.py`** — `find_repo_root()`, `data_dir()` (env override
 `VEYLATTICE_DATA_DIR`), `Settings` (`mode∈{sample,replay,live}`, `anthropic_model`,
@@ -118,8 +130,13 @@ through `FixtureRepository` directly.
   so money, counts, boolean flags and identifiers use `strict=True`; enum parsing and
   list→tuple conversion stay lax so JSON still loads.
 - **Manager-approval integrity.** An approval counts only if it is for *this* employee
-  and software **and** `approved_by == employee.manager_id`. Missing `manager_id` is
-  handled conservatively as "cannot verify" (fails the check).
+  and software **and** `approved_by == employee.manager_id`. A missing `manager_id` is
+  unknown critical evidence → the check is **BLOCKED** and the outcome escalates
+  (`escalate_policy_exception`), not `request_manager_approval`.
+- **Evidence identity & authoritative verification.** Evidence whose record IDs do not
+  match the case inputs is rejected (`EvidenceIntegrityError`) before evaluation.
+  Receipt verification re-derives the canonical result from trusted context; a stored
+  `verified` status is never trusted on its own.
 - **Version tracking.** Receipts store `fixture_version` and `policy_content_hash`
   (content hashes) plus the semantic `policy_version` ("1.0.0").
 - **Oracle isolation.** `expected_results.json` is loaded only by
@@ -147,12 +164,14 @@ into the agent's system prompt or runtime context.**
 
 ## 7. Known limitations and deferred work
 - Implemented: domain models, fixtures, scoped repository, deterministic policy
-  engines, Decision Receipt model + structural verification, config/version helpers,
-  SQLite schema + seeding, oracle loader, 70 offline tests.
-- **Structural `verify_receipt` proves internal consistency only.** It does NOT prove
-  a genuine agent run, mandatory tool activity, or evidence provenance. **Phase 3 must
-  additionally verify the current-investigation retrieval ledger, mandatory tool
-  activity, evidence references and the final recommendation against observed execution.**
+  engines, Decision Receipt model + authoritative verification, config/version helpers,
+  SQLite schema (with composite FKs) + seeding, oracle loader, 99 offline tests.
+- **Authoritative `verify_receipt` is deterministic domain verification only.** It does
+  NOT prove a genuine agent run, mandatory tool activity, or evidence provenance.
+  **Phase 3 must additionally verify the current-investigation retrieval ledger,
+  mandatory tool activity, evidence references and the final recommendation against
+  observed execution.**
+- **A follow-up independent (Codex) re-review of the P1/P2 corrections is PENDING.**
 - Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
   state machine, atomic decision/action recording, restart recovery (Phase 4); UI
   (Phase 5); live evaluation (Phase 6); release assets (Phase 7).

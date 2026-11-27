@@ -1,5 +1,19 @@
 # Changelog
 ## Unreleased
+### Phase 2 — Independent review corrections (Codex)
+Corrections for six P1 and one P2 finding from the independent Codex review of
+commit `2225a67` (see `docs/reviews/PHASE_2.md`). No dependencies, workflows or
+features added; frozen planning documents unchanged.
+- **Authoritative receipt verification:** `verify_receipt(receipt, request, evidence, …)` now recomputes the canonical evaluation from trusted context and requires an exact match (check set/statuses, coverage, allowed outcome, policy metadata, version hashes, evidence refs) instead of trusting receipt-supplied values; `build_receipt(request, evidence, …)` recomputes the evaluation itself (its `evaluation` parameter is removed).
+- **Immutable receipts:** `DecisionReceipt` is `frozen`; stored `verification_status` is documented as untrusted (authority is re-derivation via `verify_receipt`).
+- **Evidence identity integrity:** `policies.EvidenceIntegrityError`; evaluation now rejects evidence whose record identities do not match the trusted case inputs (PO ownership/role remain business checks).
+- **Manager identity classification:** unknown `manager_id` now BLOCKS the manager-approval check and escalates (`escalate_policy_exception`) rather than failing to `request_manager_approval`.
+- **Authoritative request scope:** `authoritative_scope(request)` derives the exact minimal scope from case inputs; `get_entity` enforces it, and inflated/cross-workflow allowlists are rejected on load.
+- **Relational integrity:** composite foreign keys align `decisions`/`audit_events` run↔request and `simulated_actions` decision↔run (five-table design preserved).
+- **Evidence-state consistency:** `RetrievalEvidence` validates `status`↔`record_id` combinations; `load_expected_results` rejects duplicate oracle entries.
+- Added `docs/reviews/PHASE_2.md`; updated `docs/HANDOVER.md`.
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` pass; `uv run pytest -q` = 99 passed; all eight canonical scenarios still match the unchanged oracle.
+
 ### Phase 2 — Domain and data layer
 - Added strict Pydantic v2 domain models (`veylattice/models.py`): workflow/state/check/outcome enums, immutable (`frozen`, `extra="forbid"`) business records, request models with trusted case inputs vs untrusted text, evidence bundles, typed check records, coverage, policy evaluation and the Decision Receipt. Money is integer minor units throughout.
 - Added synthetic fixtures (`data/`): eight NEW requests (`requests.json`), finance records (`finance.json`), identity records (`identity.json`), fictional policies with stable check IDs (`policies.json`), and the independently authored evaluation-only oracle (`expected_results.json`).

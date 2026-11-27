@@ -47,6 +47,67 @@ IT_MANAGER_APPROVAL = "IT_MANAGER_APPROVAL"
 IT_LICENCE_AVAILABLE = "IT_LICENCE_AVAILABLE"
 
 
+class EvidenceIntegrityError(Exception):
+    """Raised when retrieved evidence does not belong to the request under review.
+
+    This guards against evaluating a case against records for a *different*
+    entity (e.g. a supplier/PO/employee that does not match the case inputs).
+    PO ownership and role eligibility remain ordinary *business* checks — a
+    genuinely retrieved PO belonging to the wrong supplier is a valid exception
+    handled by policy precedence, not an identity error.
+    """
+
+
+def _validate_finance_evidence(request: BusinessRequest, evidence: FinanceEvidence) -> None:
+    inputs = request.finance_inputs
+    assert inputs is not None
+    if evidence.supplier is not None and evidence.supplier.supplier_id != inputs.supplier_ref:
+        raise EvidenceIntegrityError(
+            f"supplier {evidence.supplier.supplier_id} does not match case supplier "
+            f"{inputs.supplier_ref}"
+        )
+    if evidence.purchase_order is not None:
+        if inputs.po_ref is None:
+            raise EvidenceIntegrityError("purchase order supplied but request referenced none")
+        if evidence.purchase_order.purchase_order_id != inputs.po_ref:
+            raise EvidenceIntegrityError(
+                f"purchase order {evidence.purchase_order.purchase_order_id} does not match "
+                f"case PO {inputs.po_ref}"
+            )
+    for entry in evidence.invoice_history:
+        if entry.supplier_id != inputs.supplier_ref:
+            raise EvidenceIntegrityError(
+                f"invoice history entry {entry.invoice_id} belongs to supplier "
+                f"{entry.supplier_id}, not {inputs.supplier_ref}"
+            )
+
+
+def _validate_it_evidence(request: BusinessRequest, evidence: ItEvidence) -> None:
+    inputs = request.it_inputs
+    assert inputs is not None
+    if evidence.employee is not None and evidence.employee.employee_id != inputs.employee_ref:
+        raise EvidenceIntegrityError(
+            f"employee {evidence.employee.employee_id} does not match case employee "
+            f"{inputs.employee_ref}"
+        )
+    if evidence.software is not None and evidence.software.software_id != inputs.software_ref:
+        raise EvidenceIntegrityError(
+            f"software {evidence.software.software_id} does not match case software "
+            f"{inputs.software_ref}"
+        )
+    if evidence.licence is not None and evidence.licence.software_id != inputs.software_ref:
+        raise EvidenceIntegrityError(
+            f"licence for {evidence.licence.software_id} does not match case software "
+            f"{inputs.software_ref}"
+        )
+    for approval in evidence.approvals:
+        if (
+            approval.employee_id != inputs.employee_ref
+            or approval.software_id != inputs.software_ref
+        ):
+            raise EvidenceIntegrityError("approval does not match the case employee and software")
+
+
 # --------------------------------------------------------------------------- #
 # Policy catalogue (labels, references, version metadata)
 # --------------------------------------------------------------------------- #
@@ -164,6 +225,7 @@ def _evaluate_finance(
 ) -> PolicyEvaluation:
     inputs = request.finance_inputs
     assert inputs is not None
+    _validate_finance_evidence(request, evidence)
     supplier = evidence.supplier
     po = evidence.purchase_order
     history = evidence.invoice_history
@@ -373,6 +435,7 @@ def _evaluate_it(
 ) -> PolicyEvaluation:
     inputs = request.it_inputs
     assert inputs is not None
+    _validate_it_evidence(request, evidence)
     employee = evidence.employee
     software = evidence.software
     approvals = evidence.approvals
@@ -470,14 +533,27 @@ def _evaluate_it(
             )
         )
 
-    # Manager approval (blocked if employee or software unknown).
-    # Integrity: the approval must be for THIS employee and software and come
-    # from the employee's authorised manager (approved_by == employee.manager_id).
-    # A missing manager of record is handled conservatively as "cannot verify".
+    # Manager approval.
+    # Integrity: an approval must be for THIS employee and software and come from
+    # the employee's authorised manager (approved_by == employee.manager_id).
+    # - employee/software unknown      -> BLOCKED (unknown critical evidence)
+    # - manager of record unknown      -> BLOCKED (unknown critical evidence)
+    # - known manager, no valid approval -> FAIL
     if employee is None or software is None:
         findings.append(
             _Finding(
                 IT_MANAGER_APPROVAL, CheckStatus.BLOCKED, observed="employee or software unknown"
+            )
+        )
+    elif employee.manager_id is None:
+        # Unknown critical evidence: cannot verify authorisation at all.
+        findings.append(
+            _Finding(
+                IT_MANAGER_APPROVAL,
+                CheckStatus.BLOCKED,
+                observed="employee has no manager of record; cannot verify authorisation",
+                expected="approval from an authorised manager",
+                evidence_refs=(inputs.employee_ref, inputs.software_ref),
             )
         )
     else:
@@ -488,16 +564,11 @@ def _evaluate_it(
                 if a.status == "approved"
                 and a.employee_id == inputs.employee_ref
                 and a.software_id == inputs.software_ref
-                and employee.manager_id is not None
                 and a.approved_by == employee.manager_id
             ),
             None,
         )
-        expected_text = (
-            f"approval from manager {employee.manager_id}"
-            if employee.manager_id is not None
-            else "approval from an authorised manager"
-        )
+        expected_text = f"approval from manager {employee.manager_id}"
         if valid_approval is not None:
             findings.append(
                 _Finding(
@@ -509,12 +580,11 @@ def _evaluate_it(
                 )
             )
         else:
-            if employee.manager_id is None:
-                observed = "employee has no manager of record; cannot verify authorisation"
-            elif any(a.status == "approved" for a in approvals):
-                observed = "approval not from the employee's authorised manager"
-            else:
-                observed = "no approved manager approval found"
+            observed = (
+                "approval not from the employee's authorised manager"
+                if any(a.status == "approved" for a in approvals)
+                else "no approved manager approval found"
+            )
             findings.append(
                 _Finding(
                     IT_MANAGER_APPROVAL,
@@ -615,65 +685,94 @@ def evaluate(
     return _evaluate_it(request, evidence, catalogue)
 
 
-def _is_structurally_consistent(receipt: DecisionReceipt) -> bool:
-    """Internal consistency of a receipt's checks and coverage counters.
+def verify_receipt(
+    receipt: DecisionReceipt,
+    request: BusinessRequest,
+    evidence: FinanceEvidence | ItEvidence,
+    *,
+    catalogue: PolicyCatalogue | None = None,
+    data_dir: Path | None = None,
+) -> VerificationStatus:
+    """Authoritatively verify a receipt by recomputing from trusted context.
 
-    Guards against a receipt that claims completeness while its checks and
-    counters disagree (duplicate/missing check identities, mismatched tallies).
+    The receipt's own check statuses, coverage and allowed outcome are NOT
+    trusted. Instead the canonical evaluation is recomputed from the trusted
+    ``request`` + ``evidence`` (+ policy catalogue), and the receipt must match
+    it exactly: the mandatory check set and statuses, coverage, allowed outcome,
+    policy metadata, version hashes and evidence references. The proposed action
+    must equal the recomputed allowed outcome and be a permitted workflow action.
+
+    "Verified" does not mean every check passed — a correct escalation verifies.
+
+    This is deterministic *domain* verification only. It does NOT establish that
+    a genuine agent run produced the evidence or that mandatory tools were
+    actually invoked; that retrieval-ledger provenance is a Phase 3 responsibility
+    (see docs/HANDOVER.md).
     """
-    cov = receipt.coverage
-    if not cov.counters_consistent:
-        return False
-    if cov.accounted_for != len(receipt.checks):
-        return False
-    check_ids = [c.check_id for c in receipt.checks]
-    if len(check_ids) != len(set(check_ids)):
-        return False
-    passed = sum(1 for c in receipt.checks if c.status is CheckStatus.PASS)
-    failed = sum(1 for c in receipt.checks if c.status is CheckStatus.FAIL)
-    blocked = sum(1 for c in receipt.checks if c.status is CheckStatus.BLOCKED)
-    return (passed, failed, blocked) == (cov.passed, cov.failed, cov.blocked)
+    catalogue = catalogue or default_catalogue()
 
-
-def verify_receipt(receipt: DecisionReceipt) -> VerificationStatus:
-    """Structural verification: internally consistent, complete, action matches.
-
-    "Verified" does not mean every check passed — only that the receipt is
-    internally consistent and structurally complete, and that the proposed
-    action equals the deterministic allowed outcome for the workflow.
-
-    This establishes structural integrity ONLY. It does not, and cannot, prove
-    that a genuine agent run produced the evidence, that mandatory tools were
-    actually invoked, or that the retrieved records are authentic. Phase 3 must
-    additionally verify the current-investigation retrieval ledger, mandatory
-    tool activity, evidence references and the model's final recommendation
-    against observed execution (see docs/HANDOVER.md).
-    """
-    if not _is_structurally_consistent(receipt):
+    # Reject mismatched request / receipt / evidence objects.
+    if receipt.request_id != request.request_id or receipt.workflow != request.workflow:
         return VerificationStatus.REJECTED
+
+    # Recompute the authoritative evaluation; bad or mismatched evidence rejects.
+    try:
+        authoritative = evaluate(request, evidence, catalogue)
+    except (EvidenceIntegrityError, TypeError):
+        return VerificationStatus.REJECTED
+
+    # The mandatory check set, statuses, coverage and outcome must match exactly.
+    # (CheckRecord/Coverage equality compares every field, so this rejects
+    # missing, extra, duplicate, invented, wrong-workflow and tampered checks.)
+    if receipt.checks != authoritative.checks:
+        return VerificationStatus.REJECTED
+    if receipt.coverage != authoritative.coverage:
+        return VerificationStatus.REJECTED
+    if receipt.allowed_outcome != authoritative.allowed_outcome:
+        return VerificationStatus.REJECTED
+
+    # Policy identity, semantic version, content hash and fixture snapshot.
+    if (
+        receipt.policy_id != authoritative.policy_id
+        or receipt.policy_version != authoritative.policy_version
+        or receipt.policy_content_hash != config.policy_version(data_dir)
+        or receipt.fixture_version != config.fixture_version(data_dir)
+    ):
+        return VerificationStatus.REJECTED
+
+    # Evidence references must match the actual retrieval evidence.
+    if receipt.evidence != evidence.retrieval:
+        return VerificationStatus.REJECTED
+
+    # Proposed action (model-supplied) must be a permitted, matching action.
     if receipt.proposed_action is None:
         return VerificationStatus.NEEDS_RECOMMENDATION
     if receipt.proposed_action not in outcomes_for(receipt.workflow):
         return VerificationStatus.REJECTED
-    if not receipt.coverage.complete:
-        return VerificationStatus.REJECTED
-    if receipt.proposed_action != receipt.allowed_outcome:
+    if receipt.proposed_action != authoritative.allowed_outcome:
         return VerificationStatus.REJECTED
     return VerificationStatus.VERIFIED
 
 
 def build_receipt(
     request: BusinessRequest,
-    evaluation: PolicyEvaluation,
     evidence: FinanceEvidence | ItEvidence,
     *,
+    catalogue: PolicyCatalogue | None = None,
     run_id: str | None = None,
     proposed_action: Outcome | None = None,
     summary: str | None = None,
     communication_draft: str | None = None,
     data_dir: Path | None = None,
 ) -> DecisionReceipt:
-    """Assemble a Decision Receipt from deterministic data (+ optional model prose)."""
+    """Assemble a Decision Receipt authoritatively from trusted context.
+
+    The deterministic evaluation is recomputed here (not trusted from a caller),
+    so a receipt can only ever embed the canonical checks, coverage and outcome.
+    Version identifiers describe the snapshot of data/policy actually used.
+    """
+    catalogue = catalogue or default_catalogue()
+    evaluation = evaluate(request, evidence, catalogue)
     receipt = DecisionReceipt(
         request_id=request.request_id,
         workflow=request.workflow,
@@ -690,4 +789,5 @@ def build_receipt(
         policy_content_hash=config.policy_version(data_dir),
         fixture_version=config.fixture_version(data_dir),
     )
-    return receipt.model_copy(update={"verification_status": verify_receipt(receipt)})
+    status = verify_receipt(receipt, request, evidence, catalogue=catalogue, data_dir=data_dir)
+    return receipt.model_copy(update={"verification_status": status})

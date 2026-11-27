@@ -7,6 +7,7 @@ eight canonical cases do not cover.
 """
 
 import pytest
+from pydantic import ValidationError
 
 from veylattice import policies
 from veylattice.evaluation import load_expected_results
@@ -213,7 +214,7 @@ def test_missing_po_blocks_dependent_checks() -> None:
 
 
 def _active_employee(role="Engineering") -> Employee:
-    return Employee(employee_id="EMP-A", name="X", status="active", role=role)
+    return Employee(employee_id="EMP-A", name="X", status="active", role=role, manager_id="EMP-MGR")
 
 
 def _approved_software(roles=("Engineering",)) -> SoftwareCatalogueItem:
@@ -331,13 +332,14 @@ def test_approval_from_unauthorised_manager_is_rejected() -> None:
     assert evaluation.allowed_outcome == Outcome.REQUEST_MANAGER_APPROVAL
 
 
-def test_approval_for_other_employee_is_ignored() -> None:
+def test_approval_for_other_employee_is_rejected_as_inconsistent() -> None:
+    # An approval naming a different employee is inconsistent critical evidence
+    # (Codex P1 #3): it is rejected before evaluation, never silently ignored.
     request = _it_request()
     evidence = _it_evidence(
         employee=_managed_employee("EMP-MGR"),
         software=_approved_software(),
         approvals=[
-            # Right manager, but the approval is for a different employee.
             ManagerApproval(
                 employee_id="EMP-OTHER",
                 software_id="SW-A",
@@ -347,13 +349,16 @@ def test_approval_for_other_employee_is_ignored() -> None:
         ],
         licence=_licence(),
     )
-    evaluation = policies.evaluate(request, evidence)
-    status = {c.check_id: c.status for c in evaluation.checks}
-    assert status[policies.IT_MANAGER_APPROVAL] == CheckStatus.FAIL
-    assert evaluation.allowed_outcome == Outcome.REQUEST_MANAGER_APPROVAL
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.evaluate(request, evidence)
 
 
-def test_missing_manager_identity_is_conservative() -> None:
+def test_missing_manager_identity_blocks_and_escalates() -> None:
+    # SPEC CORRECTION (Codex P1 #4): a missing manager of record is UNKNOWN
+    # critical evidence, not a failed approval. Previously this asserted FAIL ->
+    # request_manager_approval; the correct behaviour is BLOCKED ->
+    # escalate_policy_exception (consistent with other unknown-critical-evidence
+    # handling in the IT precedence).
     request = _it_request()
     evidence = _it_evidence(
         employee=_managed_employee(None),  # no manager of record
@@ -370,108 +375,245 @@ def test_missing_manager_identity_is_conservative() -> None:
     )
     evaluation = policies.evaluate(request, evidence)
     status = {c.check_id: c.status for c in evaluation.checks}
-    assert status[policies.IT_MANAGER_APPROVAL] == CheckStatus.FAIL
-    assert evaluation.allowed_outcome == Outcome.REQUEST_MANAGER_APPROVAL
+    assert status[policies.IT_MANAGER_APPROVAL] == CheckStatus.BLOCKED
+    assert evaluation.allowed_outcome == Outcome.ESCALATE_POLICY_EXCEPTION
 
 
-# -- Decision Receipt + verification --------------------------------------- #
+# -- evidence identity integrity (Codex P1 #3) ----------------------------- #
+
+
+def test_finance_rejects_mismatched_supplier_evidence() -> None:
+    request = _finance_request(supplier_ref="SUP-A")
+    evidence = _finance_evidence(
+        supplier=Supplier(supplier_id="SUP-WRONG", name="X", status="active"),
+        purchase_order=PurchaseOrder(
+            purchase_order_id="PO-A", supplier_id="SUP-A", amount_minor=1000, currency="AUD"
+        ),
+    )
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.evaluate(request, evidence)
+
+
+def test_finance_rejects_mismatched_po_evidence() -> None:
+    request = _finance_request(po_ref="PO-A")
+    evidence = _finance_evidence(
+        supplier=Supplier(supplier_id="SUP-A", name="X", status="active"),
+        purchase_order=PurchaseOrder(
+            purchase_order_id="PO-WRONG", supplier_id="SUP-A", amount_minor=1000, currency="AUD"
+        ),
+    )
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.evaluate(request, evidence)
+
+
+def test_finance_rejects_foreign_invoice_history() -> None:
+    request = _finance_request(supplier_ref="SUP-A")
+    evidence = _finance_evidence(
+        supplier=Supplier(supplier_id="SUP-A", name="X", status="active"),
+        purchase_order=PurchaseOrder(
+            purchase_order_id="PO-A", supplier_id="SUP-A", amount_minor=1000, currency="AUD"
+        ),
+        invoice_history=[
+            InvoiceHistoryEntry(
+                invoice_id="INV-X",
+                supplier_id="SUP-OTHER",
+                amount_minor=1,
+                currency="AUD",
+                status="paid",
+            )
+        ],
+    )
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.evaluate(request, evidence)
+
+
+def test_wrong_po_owner_is_a_business_exception_not_identity_error() -> None:
+    # A genuinely retrieved PO whose OWNER differs is a valid business exception
+    # (escalate), not an identity error — its purchase_order_id still matches.
+    request = _finance_request(supplier_ref="SUP-A", po_ref="PO-A")
+    evidence = _finance_evidence(
+        supplier=Supplier(supplier_id="SUP-A", name="X", status="active"),
+        purchase_order=PurchaseOrder(
+            purchase_order_id="PO-A", supplier_id="SUP-OTHER", amount_minor=1000, currency="AUD"
+        ),
+    )
+    evaluation = policies.evaluate(request, evidence)
+    assert evaluation.allowed_outcome == Outcome.ESCALATE_FINANCE_REVIEW
+
+
+@pytest.mark.parametrize(
+    "evidence_factory",
+    [
+        lambda: _it_evidence(
+            employee=Employee(
+                employee_id="EMP-WRONG", name="X", status="active", role="Engineering"
+            ),
+            software=_approved_software(),
+            licence=_licence(),
+        ),
+        lambda: _it_evidence(
+            employee=_active_employee(),
+            software=SoftwareCatalogueItem(
+                software_id="SW-WRONG", name="X", approved=True, eligible_roles=("Engineering",)
+            ),
+            licence=_licence(),
+        ),
+        lambda: _it_evidence(
+            employee=_active_employee(),
+            software=_approved_software(),
+            licence=LicenceRecord(software_id="SW-WRONG", total_seats=10, used_seats=1),
+        ),
+    ],
+)
+def test_it_rejects_mismatched_identity_evidence(evidence_factory) -> None:
+    request = _it_request()
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.evaluate(request, evidence_factory())
+
+
+# -- Decision Receipt + authoritative verification (Codex P1 #1, #2) -------- #
 
 
 def test_receipt_verified_when_action_matches(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    evaluation = policies.evaluate(request, evidence)
-    receipt = policies.build_receipt(
-        request, evaluation, evidence, proposed_action=evaluation.allowed_outcome
-    )
+    outcome = policies.evaluate(request, evidence).allowed_outcome
+    receipt = policies.build_receipt(request, evidence, proposed_action=outcome)
     assert receipt.verification_status == VerificationStatus.VERIFIED
+    assert policies.verify_receipt(receipt, request, evidence) == VerificationStatus.VERIFIED
     assert receipt.coverage.complete
-    assert receipt.fixture_version and receipt.policy_version
+
+
+def test_receipt_verified_for_correct_escalation(repo: FixtureRepository) -> None:
+    # "Verified" does not require all checks to pass — a correct escalation verifies.
+    request = repo.get_request("FIN-004")
+    evidence = repo.collect_case_evidence("FIN-004")
+    outcome = policies.evaluate(request, evidence).allowed_outcome
+    receipt = policies.build_receipt(request, evidence, proposed_action=outcome)
+    assert outcome == Outcome.ESCALATE_FINANCE_REVIEW
+    assert policies.verify_receipt(receipt, request, evidence) == VerificationStatus.VERIFIED
 
 
 def test_receipt_needs_recommendation_without_action(repo: FixtureRepository) -> None:
     request = repo.get_request("IT-001")
     evidence = repo.collect_case_evidence("IT-001")
-    evaluation = policies.evaluate(request, evidence)
-    receipt = policies.build_receipt(request, evaluation, evidence)
-    assert receipt.verification_status == VerificationStatus.NEEDS_RECOMMENDATION
+    receipt = policies.build_receipt(request, evidence)
+    assert policies.verify_receipt(request=request, evidence=evidence, receipt=receipt) == (
+        VerificationStatus.NEEDS_RECOMMENDATION
+    )
 
 
 def test_receipt_rejected_on_action_mismatch(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    evaluation = policies.evaluate(request, evidence)
     receipt = policies.build_receipt(
-        request, evaluation, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
-    # Tamper: propose a different (valid finance) action than the allowed outcome.
     tampered = receipt.model_copy(update={"proposed_action": Outcome.ESCALATE_DUPLICATE})
-    assert policies.verify_receipt(tampered) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
 
 
 def test_verification_rejects_unsupported_outcome(repo: FixtureRepository) -> None:
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    evaluation = policies.evaluate(request, evidence)
-    receipt = policies.build_receipt(request, evaluation, evidence)
-    # An IT outcome is not a permitted finance action.
+    receipt = policies.build_receipt(request, evidence)
     tampered = receipt.model_copy(update={"proposed_action": Outcome.ROUTE_TO_FULFILMENT})
-    assert policies.verify_receipt(tampered) == VerificationStatus.REJECTED
+    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
 
 
-def _check(check_id: str, status: CheckStatus = CheckStatus.PASS) -> CheckRecord:
-    return CheckRecord(check_id=check_id, label="l", status=status, policy_reference="ref")
+# Codex P1 #1 confirmed reproductions: receipts that previously "verified".
 
 
-def _receipt(**overrides) -> DecisionReceipt:
-    base = dict(
-        request_id="FIN-X",
+def test_invented_check_receipt_is_rejected(repo: FixtureRepository) -> None:
+    # Reproduction A: a single invented check with fabricated policy metadata.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    forged = DecisionReceipt(
+        request_id="FIN-003",
         workflow=Workflow.FINANCE,
-        checks=(_check("C1"),),
+        checks=(
+            CheckRecord(
+                check_id="ARBITRARY", label="x", status=CheckStatus.PASS, policy_reference="x"
+            ),
+        ),
         evidence=(),
         coverage=Coverage(required=1, accounted_for=1, passed=1, failed=0, blocked=0),
         allowed_outcome=Outcome.MARK_READY_FOR_PROCESSING,
         proposed_action=Outcome.MARK_READY_FOR_PROCESSING,
-        policy_id="POL-FIN-1",
-        policy_version="1.0.0",
-        policy_content_hash="cafef00d",
-        fixture_version="deadbeef",
+        policy_id="FORGED",
+        policy_version="9.9.9",
+        policy_content_hash="0000",
+        fixture_version="0000",
     )
-    base.update(overrides)
-    return DecisionReceipt(**base)
+    assert policies.verify_receipt(forged, request, evidence) == VerificationStatus.REJECTED
 
 
-def test_verification_rejects_incomplete_coverage() -> None:
-    # Consistent counters, but not every required check is accounted for.
-    receipt = _receipt(
-        coverage=Coverage(required=6, accounted_for=1, passed=1, failed=0, blocked=0),
+def test_real_checks_with_wrong_allowed_outcome_is_rejected(repo: FixtureRepository) -> None:
+    # Reproduction B: start from the authoritative FIN-003 receipt, flip one check
+    # to fail but keep mark_ready_for_processing. Re-verification must reject.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
-    assert policies.verify_receipt(receipt) == VerificationStatus.REJECTED
-
-
-def test_verification_rejects_inconsistent_counters() -> None:
-    # passed+failed+blocked (3) != accounted_for (1).
-    receipt = _receipt(
-        coverage=Coverage(required=1, accounted_for=1, passed=3, failed=0, blocked=0),
+    flipped = tuple(
+        c.model_copy(update={"status": CheckStatus.FAIL})
+        if c.check_id == policies.FIN_SUPPLIER_ACTIVE
+        else c
+        for c in receipt.checks
     )
-    assert policies.verify_receipt(receipt) == VerificationStatus.REJECTED
+    tampered = receipt.model_copy(update={"checks": flipped})
+    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
 
 
-def test_verification_rejects_duplicate_check_identities() -> None:
-    receipt = _receipt(
-        checks=(_check("C1"), _check("C1")),
-        coverage=Coverage(required=2, accounted_for=2, passed=2, failed=0, blocked=0),
+def test_verification_rejects_mismatched_request(repo: FixtureRepository) -> None:
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
-    assert policies.verify_receipt(receipt) == VerificationStatus.REJECTED
+    other = repo.get_request("FIN-001")
+    other_evidence = repo.collect_case_evidence("FIN-001")
+    assert policies.verify_receipt(receipt, other, other_evidence) == VerificationStatus.REJECTED
 
 
-def test_verification_rejects_counter_check_mismatch() -> None:
-    # Coverage claims a blocked check that the checks tuple does not contain.
-    receipt = _receipt(
-        checks=(_check("C1", CheckStatus.PASS),),
-        coverage=Coverage(required=1, accounted_for=1, passed=0, failed=0, blocked=1),
+# Codex P1 #2: a verified receipt's canonical content is immutable; tampering via
+# model_copy produces a stale status that re-verification rejects.
+
+
+def test_verified_receipt_is_frozen(repo: FixtureRepository) -> None:
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
     )
-    assert policies.verify_receipt(receipt) == VerificationStatus.REJECTED
+    with pytest.raises(ValidationError):
+        receipt.proposed_action = Outcome.ESCALATE_DUPLICATE  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        {"proposed_action": Outcome.ESCALATE_DUPLICATE},
+        {"allowed_outcome": Outcome.ESCALATE_DUPLICATE},
+        {"coverage": Coverage(required=6, accounted_for=1, passed=1, failed=0, blocked=0)},
+        {"evidence": ()},
+        {"policy_id": "FORGED"},
+        {"policy_version": "9.9.9"},
+        {"policy_content_hash": "0000"},
+        {"fixture_version": "0000"},
+    ],
+)
+def test_model_copy_tampering_fails_reverification(repo: FixtureRepository, tamper) -> None:
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    assert receipt.verification_status == VerificationStatus.VERIFIED
+    tampered = receipt.model_copy(update=tamper)
+    # The stale stored status must never be trusted; re-verification rejects it.
+    assert policies.verify_receipt(tampered, request, evidence) == VerificationStatus.REJECTED
 
 
 def test_build_receipt_records_version_identifiers(repo: FixtureRepository) -> None:
@@ -479,9 +621,7 @@ def test_build_receipt_records_version_identifiers(repo: FixtureRepository) -> N
 
     request = repo.get_request("FIN-003")
     evidence = repo.collect_case_evidence("FIN-003")
-    evaluation = policies.evaluate(request, evidence)
-    receipt = policies.build_receipt(request, evaluation, evidence)
-    # Semantic policy version is human-readable; content hashes pin exact data.
+    receipt = policies.build_receipt(request, evidence)
     assert receipt.policy_version == "1.0.0"
     assert receipt.policy_content_hash == config.policy_version()
     assert receipt.fixture_version == config.fixture_version()

@@ -75,6 +75,25 @@ def _unique_index(records: list, key: str, label: str) -> dict:
     return index
 
 
+def authoritative_scope(request: BusinessRequest) -> AllowedReferences:
+    """Derive the exact, minimal retrieval scope from trusted case inputs.
+
+    This is the authority on what a case may retrieve — finance cases may reach
+    only their own supplier and (if referenced) PO; IT cases only their own
+    employee and software. No record types from the other workflow are allowed.
+    """
+    if request.workflow is Workflow.FINANCE:
+        fi = request.finance_inputs
+        assert fi is not None  # guaranteed by BusinessRequest validation
+        return AllowedReferences(
+            supplier=(fi.supplier_ref,),
+            purchase_order=(fi.po_ref,) if fi.po_ref is not None else (),
+        )
+    it = request.it_inputs
+    assert it is not None  # guaranteed by BusinessRequest validation
+    return AllowedReferences(employee=(it.employee_ref,), software=(it.software_ref,))
+
+
 class FixtureRepository:
     """Loads immutable fixtures and serves request-scoped reads."""
 
@@ -131,32 +150,17 @@ class FixtureRepository:
                 raise DataIntegrityError(f"duplicate request identifier: {request.request_id}")
             self._requests[request.request_id] = request
 
-        self._check_reference_consistency()
+        self._validate_request_scopes()
 
-    def _check_reference_consistency(self) -> None:
-        """Each case's own input references must be within its allowed scope."""
+    def _validate_request_scopes(self) -> None:
+        """Each case's declared ``allowed_references`` must EXACTLY equal the
+        minimal scope derived from its trusted case inputs — no extra IDs and no
+        record types from the other workflow."""
         for request in self._requests.values():
-            refs = request.allowed_references
-            if request.finance_inputs is not None:
-                fi = request.finance_inputs
-                if fi.supplier_ref not in refs.supplier:
-                    raise DataIntegrityError(
-                        f"{request.request_id}: supplier_ref {fi.supplier_ref} not in allowed scope"
-                    )
-                if fi.po_ref is not None and fi.po_ref not in refs.purchase_order:
-                    raise DataIntegrityError(
-                        f"{request.request_id}: po_ref {fi.po_ref} not in allowed scope"
-                    )
-            if request.it_inputs is not None:
-                it = request.it_inputs
-                if it.employee_ref not in refs.employee:
-                    raise DataIntegrityError(
-                        f"{request.request_id}: employee_ref {it.employee_ref} not in allowed scope"
-                    )
-                if it.software_ref not in refs.software:
-                    raise DataIntegrityError(
-                        f"{request.request_id}: software_ref {it.software_ref} not in allowed scope"
-                    )
+            if request.allowed_references != authoritative_scope(request):
+                raise DataIntegrityError(
+                    f"{request.request_id}: declared scope does not match trusted case inputs"
+                )
 
     # -- request access ---------------------------------------------------- #
 
@@ -171,15 +175,18 @@ class FixtureRepository:
 
     # -- scoped retrieval -------------------------------------------------- #
 
-    def _allowed_ids(self, request: BusinessRequest, record_type: str) -> tuple[str, ...]:
-        return getattr(request.allowed_references, record_type)
-
     def get_entity(self, request_id: str, record_type: str, record_id: str):
-        """Return a single scoped record, or ``None`` if permitted but absent."""
+        """Return a single scoped record, or ``None`` if permitted but absent.
+
+        Scope is derived from the request's trusted case inputs, NOT from the
+        (potentially tampered) ``allowed_references`` field, so an inflated
+        allowlist cannot widen access.
+        """
         if record_type not in ENTITY_TYPES:
             raise ScopeError(f"unknown entity type: {record_type}")
         request = self.get_request(request_id)
-        if record_id not in self._allowed_ids(request, record_type):
+        allowed = getattr(authoritative_scope(request), record_type)
+        if record_id not in allowed:
             raise ScopeError(f"record {record_id!r} is out of scope for request {request_id!r}")
         store = {
             "supplier": self._suppliers,
@@ -366,34 +373,45 @@ CREATE TABLE IF NOT EXISTS investigations (
     finished_at     TEXT,
     fixture_version TEXT,
     policy_version  TEXT,
-    receipt_json    TEXT
+    receipt_json    TEXT,
+    -- Target for composite foreign keys that must align run_id with request_id.
+    UNIQUE (run_id, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id      TEXT REFERENCES investigations(run_id),
+    run_id      TEXT,
     request_id  TEXT NOT NULL REFERENCES requests(request_id),
     event_type  TEXT NOT NULL,
     detail      TEXT,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    -- When a run is present it must belong to the same request (MATCH SIMPLE:
+    -- run-less events, run_id NULL, remain allowed and bound to the request).
+    FOREIGN KEY (run_id, request_id) REFERENCES investigations(run_id, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS decisions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id      TEXT NOT NULL UNIQUE REFERENCES investigations(run_id),
-    request_id  TEXT NOT NULL REFERENCES requests(request_id),
+    run_id      TEXT NOT NULL UNIQUE,
+    request_id  TEXT NOT NULL,
     decision    TEXT NOT NULL,
     outcome     TEXT,
-    decided_at  TEXT NOT NULL
+    decided_at  TEXT NOT NULL,
+    -- Decision's run_id and request_id must name the same investigation.
+    FOREIGN KEY (run_id, request_id) REFERENCES investigations(run_id, request_id),
+    -- Target for the simulated_actions composite foreign key.
+    UNIQUE (id, run_id)
 );
 
 CREATE TABLE IF NOT EXISTS simulated_actions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    decision_id INTEGER NOT NULL REFERENCES decisions(id),
-    run_id      TEXT NOT NULL UNIQUE REFERENCES investigations(run_id),
+    decision_id INTEGER NOT NULL,
+    run_id      TEXT NOT NULL UNIQUE,
     action_type TEXT NOT NULL,
     payload     TEXT,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    -- Action's decision_id and run_id must name the same decision.
+    FOREIGN KEY (decision_id, run_id) REFERENCES decisions(id, run_id)
 );
 """
 

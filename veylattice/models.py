@@ -273,6 +273,18 @@ class RetrievalEvidence(_Record):
     def found(self) -> bool:
         return self.status is EvidenceStatus.RETRIEVED
 
+    @model_validator(mode="after")
+    def _status_consistent_with_record_id(self) -> RetrievalEvidence:
+        # A performed lookup (found or empty) and a never-attempted required
+        # lookup all concern a specific reference, so an identifier is required.
+        # NO_REFERENCE means no reference existed, so it must carry no identifier.
+        if self.status is EvidenceStatus.NO_REFERENCE:
+            if self.record_id is not None:
+                raise ValueError("NO_REFERENCE evidence must not carry a record_id")
+        elif self.record_id is None:
+            raise ValueError(f"{self.status} evidence requires a record_id")
+        return self
+
 
 class FinanceEvidence(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -351,14 +363,20 @@ class DecisionReceipt(BaseModel):
     content hashes that pin the exact business records and policy definitions
     used; ``policy_version`` is the human-readable semantic policy version.
 
-    NOTE: structural verification of a receipt (see ``policies.verify_receipt``)
-    establishes internal consistency only. It does NOT establish that a genuine
-    agent run produced the evidence. Phase 3 must additionally verify the actual
-    retrieval ledger, mandatory tool activity, evidence references and the final
-    recommendation against observed execution.
+    This model is ``frozen`` so a built receipt cannot be mutated in place.
+    However, a frozen model does not prevent ``model_copy(update=...)`` from
+    producing an inconsistent copy, so the stored ``verification_status`` must
+    NOT be trusted as standalone proof. Authority rests with
+    ``policies.verify_receipt(receipt, request, evidence)``, which recomputes the
+    canonical result from trusted context every time.
+
+    NOTE: even authoritative verification is *deterministic domain* verification.
+    It does NOT establish that a genuine agent run produced the evidence. Phase 3
+    must additionally verify the actual retrieval ledger, mandatory tool activity,
+    evidence references and the final recommendation against observed execution.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     request_id: StrictStr
     workflow: Workflow
