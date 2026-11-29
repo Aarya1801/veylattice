@@ -287,9 +287,23 @@ new); `git diff --check` clean. All eight canonical scenarios and their individu
 check statuses still match the unchanged oracle. No dependencies added; frozen
 planning documents, canonical fixtures and the oracle unchanged.
 
-## Follow-up independent verification
-**PENDING.** Codex has confirmed the original seven findings (at `0dbb975`) and,
-at `c2d1a58`, independently confirmed finding #9 resolved and finding #8 only
-partially resolved. The residual snapshot-binding correction above has **not** yet
-been independently re-reviewed; this record must not claim it is independently
-verified until a follow-up review occurs.
+## Follow-up independent verification — `c2d1a58..95fe189`
+**COMPLETE — PASS.** Codex independently reviewed the residual snapshot-binding
+correction over the range `c2d1a58..95fe189` and issued a final recommendation of
+**PASS**:
+- **All nine findings resolved at their intended boundaries** (the original seven,
+  #9 retrieval-ledger consistency, and #8 snapshot/version integrity including the
+  residual input-binding defect).
+- Independently ran the suite: **117 tests passed** (0.61s).
+- Ruff lint, Ruff formatting and `git diff --check` all passed.
+- **No material regressions identified.**
+
+Phase 2 is **formally accepted**. Phase 3 is ready for owner authorisation.
+
+The residual limitations below the domain layer are unchanged by acceptance:
+authoritative `verify_receipt` / snapshot binding remain **deterministic domain**
+verification only. They do not establish a genuine agent run, mandatory tool
+activity, or evidence provenance — retrieval-ledger provenance against observed
+execution, mandatory tool activity and recommendation-vs-execution checks remain
+**Phase 3** responsibilities. Agent engine, approval/state machine, UI, live
+evaluation and release assets remain unimplemented (Phases 3–7).

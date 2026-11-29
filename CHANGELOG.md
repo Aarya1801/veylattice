@@ -37,7 +37,12 @@ redesigned and no existing verification was weakened.
 - Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
   `uv run ruff format --check .` pass; `uv run pytest -q` = **117 passed**;
   `git diff --check` clean; all eight canonical scenarios and check statuses still
-  match the unchanged oracle. Independent re-review of this fix remains **pending**.
+  match the unchanged oracle.
+- **Independent review (Codex) — PASS.** Codex independently reviewed
+  `c2d1a58..95fe189`: all **nine** findings resolved at their intended boundaries,
+  **117 tests independently passed** (0.61s), Ruff lint/formatting and
+  `git diff --check` passed, no material regressions. **Phase 2 is formally
+  accepted; Phase 3 is ready for owner authorisation.** See `docs/reviews/PHASE_2.md`.
 
 ### Phase 2 — Follow-up review corrections (Codex)
 Corrections for two further P1 findings from Codex's re-review of commit `0dbb975`

@@ -30,20 +30,20 @@ Non-negotiables:
 
 ## 3. Current development status
 - **Phase 0 (planning docs)** and **Phase 1 (foundation/tooling)**: complete and committed.
-- **Phase 2 (domain and data layer)**: implemented. Codex reviewed `2225a67` (6×P1,
-  1×P2) → corrected in `0dbb975`; Codex re-reviewed `0dbb975`, **confirmed the seven
-  original findings resolved**, and raised **two further P1 defects** (#8 snapshot/
-  version provenance, #9 retrieval-ledger consistency), corrected in `c2d1a58`. Codex
-  then re-reviewed `c2d1a58`: **finding #9 independently resolved**, but **finding #8
-  only partially resolved** — a residual snapshot-binding defect (receipt `request`/
-  `evidence` not bound to the snapshot supplying the version hashes). The owner
-  authorised correcting only that residual defect; it is now corrected in the working
-  tree (see `docs/reviews/PHASE_2.md`). **Independent re-review of this residual
-  correction is PENDING** — do not treat it as independently verified.
-- **Local verification after the residual correction:** `uv lock --check`,
+- **Phase 2 (domain and data layer): FORMALLY ACCEPTED.** Review trail: Codex
+  reviewed `2225a67` (6×P1, 1×P2) → corrected in `0dbb975`; re-reviewed `0dbb975`
+  (seven original findings resolved) and raised **two further P1 defects** (#8
+  snapshot/version provenance, #9 retrieval-ledger consistency) → corrected in
+  `c2d1a58`; re-reviewed `c2d1a58` (#9 resolved; #8 partially resolved — a residual
+  input-binding defect) → corrected in `95fe189`. Codex independently reviewed
+  `c2d1a58..95fe189` and issued a final **PASS**: **all nine findings resolved at
+  their intended boundaries**, 117 tests independently passed, Ruff lint/formatting
+  and `git diff --check` passed, no material regressions. See `docs/reviews/PHASE_2.md`.
+- **Verification (local + independently reproduced):** `uv lock --check`,
   `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` all pass;
-  **`uv run pytest -q` = 117 passed** (108 + 9 new); `git diff --check` clean.
-  All eight canonical scenarios and check statuses still match the unchanged oracle.
+  **`uv run pytest -q` = 117 passed**; `git diff --check` clean. All eight canonical
+  scenarios and check statuses match the unchanged oracle.
+- **Phase 3 is ready for owner authorisation** (not yet authorised; see §8).
 - **Phases 3–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -207,10 +207,11 @@ into the agent's system prompt or runtime context.**
   **Phase 3 must additionally verify the current-investigation retrieval ledger,
   mandatory tool activity, evidence references and the final recommendation against
   observed execution.**
-- **A follow-up independent (Codex) re-review of the P1 #8 residual snapshot-binding
-  correction is PENDING.** Codex has confirmed the original seven findings (at
-  `0dbb975`) and, at `c2d1a58`, finding #9 resolved and finding #8 only partially
-  resolved; the residual fix in the working tree is not yet independently verified.
+- **Independent review of Phase 2 is COMPLETE (PASS).** Codex independently reviewed
+  `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
+  boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
+  regressions), and Phase 2 is formally accepted. The next independent review is
+  planned for Phase 6 (see §10).
 - Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
   state machine, atomic decision/action recording, restart recovery (Phase 4); UI
   (Phase 5); live evaluation (Phase 6); release assets (Phase 7).
