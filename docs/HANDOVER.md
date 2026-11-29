@@ -43,8 +43,21 @@ Non-negotiables:
   `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` all pass;
   **`uv run pytest -q` = 117 passed**; `git diff --check` clean. All eight canonical
   scenarios and check statuses match the unchanged oracle.
-- **Phase 3 is ready for owner authorisation** (not yet authorised; see §8).
-- **Phases 3–7: not implemented.**
+- **Phase 3 (agent) — FIRST BOUNDED PORTION IMPLEMENTED (not yet reviewed).** The
+  owner authorised only: the five native tool schemas, typed tool argument
+  validation, request-scoped tool dispatch foundations, the current-investigation
+  retrieval ledger, and offline unit tests. Delivered in `veylattice/tools.py`
+  (`ToolSession`, `RetrievalLedger`, strict arg models, `tool_schemas()`) with
+  `tests/test_tools.py` (+47). `uv run pytest` = **164 passed**; Ruff lint/format,
+  `uv lock --check`, `uv sync --locked` and `git diff --check` all clean. The eight
+  canonical outcomes now also reconstruct from the agent retrieval-ledger path
+  (not `collect_case_evidence`) and still match the unchanged oracle. **Stopped at
+  this bounded checkpoint; not committed (awaiting owner approval).**
+- **Remaining Phase 3 (NOT yet implemented):** the model/orchestration loop and
+  provider adapter (`veylattice/agent.py`), the investigator system prompt
+  (`prompts/investigator.md`), execution/trace collection, token/cost/time limits
+  and explicit failures, and the owner-authorised live smoke test.
+- **Phases 4–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
 Flat package `veylattice/` (editable install); fixtures in `data/`; entry `app.py`
@@ -133,9 +146,33 @@ their retained hashes), file-name constants. (The old cached path-based
 **`veylattice/evaluation.py`** — `load_expected_results(data_dir=None) -> dict[str, ExpectedOutcome]`.
 The live evaluation runner is Phase 6; only the oracle loader exists now.
 
+**`veylattice/tools.py`** (Phase 3, first bounded portion) — the agent tool surface,
+no model/loop. `TOOL_NAMES` (the five allowlisted tools) and typed error-code
+constants (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `SCOPE_DENIED`,
+`INCOMPLETE_INVESTIGATION`, `REQUEST_MISMATCH`, `OUTCOME_MISMATCH`,
+`UNSUPPORTED_ACTION`, `INVALID_POLICY_REFERENCE`, `INVALID_FINDING`,
+`MISSING_FINDING`). Strict argument models (`extra="forbid"`, bounded):
+`GetEntityArgs`, `GetRelatedRecordsArgs`, `GetPolicyArgs`, `ValidateRequestArgs`,
+`Finding`, `SubmitRecommendationArgs`.
+- `RetrievalLedger(request)` — the current-investigation observed ledger.
+  `record_entity`/`record_related`, `missing_record_types()`, `is_complete()`,
+  `observed_ledger() -> tuple[RetrievalEvidence,...]` (un-attempted required
+  lookups reported as `NOT_REQUESTED`; unreferenced ones as `NO_REFERENCE`),
+  `build_evidence() -> FinanceEvidence|ItEvidence` (raises if incomplete). Built
+  from actual dispatch only — **never** from `collect_case_evidence`.
+- `ToolResult(tool, ok, content)` — JSON-serialisable dispatch result; `.is_error`.
+- `ToolSession(repository, request_id)` — request-scoped dispatch. `.request`,
+  `.ledger`, `.tool_schemas()` (workflow-scoped Messages-API defs), and
+  `dispatch(tool_name, arguments) -> ToolResult`. Enforces the allowlist, strict
+  arg validation, repository scope (out-of-scope/cross-workflow → `scope_denied`),
+  the `incomplete_investigation` gate on `validate_request`, and the deterministic
+  `submit_recommendation` gate (canonical outcome, valid references/findings, every
+  failed/blocked check represented). Mutates no persistent state; builds no receipt.
+
 Interaction: UI → service (Phase 3/4) → repository (scoped reads) and policies
-(pure). The model will reach data only through the five tools (Phase 3), never
-through `FixtureRepository` directly.
+(pure). The model reaches data only through the five tools via `ToolSession`
+(dispatch now implemented; the model loop that calls it is a later Phase 3
+portion), never through `FixtureRepository` directly.
 
 ## 5. Important implementation decisions
 - **Trusted structured case inputs vs untrusted text.** `BusinessRequest.request_text`
@@ -201,7 +238,9 @@ into the agent's system prompt or runtime context.**
 - Implemented: domain models, fixtures, scoped repository, deterministic policy
   engines, Decision Receipt model + authoritative, snapshot-bound verification with
   retrieval-ledger validation and request/evidence snapshot binding, config helpers,
-  SQLite schema (with composite FKs) + seeding, oracle loader, 117 offline tests.
+  SQLite schema (with composite FKs) + seeding, oracle loader, and (Phase 3 first
+  portion) the five native tool schemas, typed argument validation, request-scoped
+  dispatch and the current-investigation retrieval ledger. 164 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT prove a genuine agent run, mandatory tool activity, or evidence provenance.
   **Phase 3 must additionally verify the current-investigation retrieval ledger,
@@ -212,9 +251,14 @@ into the agent's system prompt or runtime context.**
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
   regressions), and Phase 2 is formally accepted. The next independent review is
   planned for Phase 6 (see §10).
-- Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
-  state machine, atomic decision/action recording, restart recovery (Phase 4); UI
-  (Phase 5); live evaluation (Phase 6); release assets (Phase 7).
+- Deferred: remaining Phase 3 — the model/orchestration loop and provider adapter
+  (`agent.py`), the investigator system prompt, trace collection, token/cost/time
+  limits and explicit failures, verification of mandatory tool activity and the
+  final recommendation against *observed execution*, and the owner-authorised live
+  smoke test; approval service, state machine, atomic decision/action recording,
+  restart recovery (Phase 4); UI (Phase 5); live evaluation (Phase 6); release
+  assets (Phase 7). (The five tool schemas, typed validation, scoped dispatch and
+  the retrieval ledger are now implemented; see §4.)
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;
   revisit before any packaged distribution in Phase 7).

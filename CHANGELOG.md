@@ -1,5 +1,56 @@
 # Changelog
 ## Unreleased
+### Phase 3 — Native tool schemas, scoped dispatch and retrieval ledger (first bounded portion)
+First authorised portion of Phase 3. Implements the agent's *tool surface* only;
+the model/orchestration loop, provider adapter, live API integration, UI and
+approval service are **not** implemented here (later Phase 3/4 portions). No
+dependencies added; frozen planning docs, canonical fixtures and the evaluation
+oracle (`expected_results.json`, never read by this module) unchanged. Existing
+Phase 2 verification was not weakened.
+- **Five native tool schemas (`veylattice/tools.py`):** exactly `get_entity`,
+  `get_related_records`, `get_policy`, `validate_request`, `submit_recommendation`,
+  exposed as Messages-API tool definitions via `ToolSession.tool_schemas()`,
+  workflow-scoped (record-type and outcome enums narrowed to the case's workflow;
+  every schema sets `additionalProperties: false`).
+- **Typed tool argument validation:** strict Pydantic models (`extra="forbid"`,
+  bounded string lengths and collection sizes) for every tool; malformed, missing,
+  extra or oversized arguments return a typed `invalid_arguments` error with a
+  sanitised message (no input echo, no stack trace).
+- **Request-scoped dispatch foundations:** `ToolSession(repository, request_id)`
+  holds the trusted request context (supplied by the application, never the model)
+  and routes allowlisted calls to scoped repository reads and the deterministic
+  policy engine. Unknown tools are denied; out-of-scope and cross-workflow
+  identifiers are denied via the repository's authoritative scope (`scope_denied`);
+  no shell/network/filesystem/SQL/approval tool exists; no persistent state is
+  mutated and no receipt is assembled here.
+- **Current-investigation retrieval ledger:** `RetrievalLedger` records only what
+  the agent actually retrieved, distinguishing `RETRIEVED` / `ABSENT` (negative
+  lookup) / `NO_REFERENCE` / `NOT_REQUESTED` (a required lookup never attempted —
+  the previously reserved `EvidenceStatus` value is now produced). Evidence for
+  evaluation is assembled from the ledger alone; `collect_case_evidence` is **not**
+  used. `validate_request` returns a typed `incomplete_investigation` error naming
+  the missing record categories until every required retrieval has been attempted.
+- **Deterministic recommendation gate (`submit_recommendation`):** rejects a
+  mismatched request, an incomplete investigation, a non-canonical or
+  cross-workflow outcome/action, unknown policy references, findings citing unknown
+  checks or hallucinated evidence, and any unrepresented failed/blocked check. The
+  allowed outcome is recomputed from the observed evidence; the model cannot
+  override trusted values. On success it returns an acceptance payload only (no
+  receipt build, no state change).
+- **Tests (`tests/test_tools.py`, +47):** schema shape/scoping; argument validation
+  (unknown tool, missing/extra/wrong-type/oversized args); scoped dispatch
+  (in-scope found/absent, out-of-scope and cross-workflow denial, scoped related
+  lists, policy retrieval); ledger states incl. a synthetic `NO_REFERENCE` case and
+  `NOT_REQUESTED` reporting, completeness, incomplete-build refusal and duplicate
+  idempotency; `validate_request` reconstructing all eight canonical outcomes from
+  the agent path against the independent oracle; the full `submit_recommendation`
+  gate; and FIN-004 prompt-injection resistance (untrusted text cannot force
+  `mark_ready_for_processing`).
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest` = **164 passed** (117 prior +
+  47 new); `git diff --check` clean. All eight canonical scenarios still match the
+  unchanged oracle, now also via the agent retrieval-ledger path.
+
 ### Phase 2 — Residual snapshot-binding correction (Codex P1 #8)
 Correction for the residual snapshot-binding defect from Codex's independent
 re-review of commit `c2d1a58`, which confirmed 108 passing tests, all eight
