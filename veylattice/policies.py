@@ -13,6 +13,7 @@ is only ever attached as reviewable content, never used to decide the outcome.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
@@ -285,6 +286,14 @@ class Snapshot(Protocol):
     A single object owns the policy catalogue and the fixture content hash, so the
     policy actually evaluated and the version identifiers stamped always describe
     the same loaded snapshot. ``FixtureRepository`` satisfies this structurally.
+
+    The scoped-read methods (``get_request``, ``get_entity``,
+    ``get_related_records``) let the receipt API bind the supplied request and
+    typed evidence back to this authoritative snapshot (see
+    ``_bind_inputs_to_snapshot``), so a receipt cannot be stamped with one
+    snapshot's version hashes while carrying another snapshot's (or a modified)
+    data. These reads establish *domain* data consistency only; they never
+    replace or populate the agent's observed retrieval ledger.
     """
 
     @property
@@ -292,6 +301,140 @@ class Snapshot(Protocol):
 
     @property
     def fixture_version(self) -> str: ...
+
+    def get_request(self, request_id: str) -> BusinessRequest: ...
+
+    def get_entity(self, request_id: str, record_type: str, record_id: str): ...
+
+    def get_related_records(self, request_id: str, record_type: str) -> tuple: ...
+
+
+# --------------------------------------------------------------------------- #
+# Snapshot binding: tie the supplied request + typed evidence to the snapshot
+# --------------------------------------------------------------------------- #
+
+
+def _bind_request_to_snapshot(request: BusinessRequest, snapshot: Snapshot) -> BusinessRequest:
+    """Return the authoritative request for ``request`` from the snapshot.
+
+    The supplied request's *trusted* content (workflow, case inputs, scope) must
+    equal the authoritative record the snapshot holds under the same ID. This
+    rejects a stale, foreign or modified request being evaluated under a snapshot
+    whose version hashes describe different data. Untrusted/presentational fields
+    (``request_text``, ``subject``, ``department``, lifecycle ``state``) are not
+    part of the deterministic evaluation or scope and are deliberately not bound.
+    Comparison is by value, so equal-but-distinct Python objects are accepted.
+    """
+    try:
+        authoritative = snapshot.get_request(request.request_id)
+    except Exception as exc:  # unknown request / failed snapshot lookup
+        raise EvidenceIntegrityError(
+            f"request {request.request_id!r} is not part of the authoritative snapshot"
+        ) from exc
+    if (
+        request.workflow != authoritative.workflow
+        or request.finance_inputs != authoritative.finance_inputs
+        or request.it_inputs != authoritative.it_inputs
+        or request.allowed_references != authoritative.allowed_references
+    ):
+        raise EvidenceIntegrityError(
+            f"supplied request {request.request_id!r} does not match the authoritative "
+            "snapshot (stale or modified trusted case inputs)"
+        )
+    return authoritative
+
+
+def _authoritative_records(authoritative: BusinessRequest, snapshot: Snapshot) -> tuple:
+    """Gather the snapshot's scoped records for a request, failing safely."""
+    rid = authoritative.request_id
+    try:
+        if authoritative.workflow is Workflow.FINANCE:
+            inputs = authoritative.finance_inputs
+            assert inputs is not None
+            supplier = snapshot.get_entity(rid, "supplier", inputs.supplier_ref)
+            po = (
+                snapshot.get_entity(rid, "purchase_order", inputs.po_ref)
+                if inputs.po_ref is not None
+                else None
+            )
+            history = snapshot.get_related_records(rid, "invoice_history")
+            return ("finance", supplier, po, history)
+        inputs = authoritative.it_inputs
+        assert inputs is not None
+        employee = snapshot.get_entity(rid, "employee", inputs.employee_ref)
+        software = snapshot.get_entity(rid, "software", inputs.software_ref)
+        approvals = snapshot.get_related_records(rid, "manager_approval")
+        licences = snapshot.get_related_records(rid, "licence")
+        licence = licences[0] if licences else None
+        return ("it", employee, software, approvals, licence)
+    except EvidenceIntegrityError:
+        raise
+    except Exception as exc:  # scoped-read failure: cannot establish authority
+        raise EvidenceIntegrityError(
+            f"could not establish authoritative records for {rid!r} from the snapshot"
+        ) from exc
+
+
+def _bind_inputs_to_snapshot(
+    request: BusinessRequest,
+    evidence: FinanceEvidence | ItEvidence,
+    snapshot: Snapshot,
+) -> None:
+    """Bind the supplied request and typed evidence to the authoritative snapshot.
+
+    This is the single shared guard for both receipt entry points. It rejects
+    stale, foreign, modified or inconsistent request/evidence objects before any
+    receipt is built or verified, by requiring the supplied typed business records
+    and related collections to equal (by value) the snapshot's scoped records.
+    Collections are compared order-independently. Record IDs, supplied version
+    hashes, object identity and the resulting policy outcome are deliberately NOT
+    used as the test — only the authoritative record content is.
+
+    The agent's observed retrieval ledger (``evidence.retrieval``) is validated
+    separately by ``validate_retrieval_ledger`` and is never replaced or populated
+    from the snapshot here; actual tool-call provenance remains Phase 3 scope.
+    """
+    authoritative = _bind_request_to_snapshot(request, snapshot)
+    records = _authoritative_records(authoritative, snapshot)
+
+    if isinstance(evidence, FinanceEvidence):
+        if records[0] != "finance":
+            raise EvidenceIntegrityError("finance evidence supplied for a non-finance request")
+        _, supplier, po, history = records
+        if evidence.supplier != supplier:
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: supplier evidence does not match the snapshot"
+            )
+        if evidence.purchase_order != po:
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: purchase-order evidence does not match the snapshot"
+            )
+        if Counter(evidence.invoice_history) != Counter(history):
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: invoice history does not match the snapshot"
+            )
+    elif isinstance(evidence, ItEvidence):
+        if records[0] != "it":
+            raise EvidenceIntegrityError("IT evidence supplied for a non-IT request")
+        _, employee, software, approvals, licence = records
+        if evidence.employee != employee:
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: employee evidence does not match the snapshot"
+            )
+        if evidence.software != software:
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: software evidence does not match the snapshot"
+            )
+        if Counter(evidence.approvals) != Counter(approvals):
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: manager approvals do not match the snapshot"
+            )
+        if evidence.licence != licence:
+            raise EvidenceIntegrityError(
+                f"{authoritative.request_id}: licence evidence does not match the snapshot"
+            )
+    else:  # pragma: no cover - defensive; evaluate() also type-checks
+        raise EvidenceIntegrityError("unknown evidence type")
 
 
 # --------------------------------------------------------------------------- #
@@ -847,8 +990,12 @@ def verify_receipt(
 
     Version identifiers are compared against the SAME snapshot that supplied the
     policy evaluation, so a receipt stamped from an unrelated directory or a stale
-    path-based hash cannot verify. "Verified" does not mean every check passed —
-    a correct escalation verifies.
+    path-based hash cannot verify. The supplied ``request`` and typed ``evidence``
+    are additionally bound to that snapshot (``_bind_inputs_to_snapshot``): their
+    trusted case inputs and typed business records must equal the snapshot's own
+    scoped records, so stale or modified data cannot be verified under another
+    snapshot's version hashes even when it would produce the same outcome.
+    "Verified" does not mean every check passed — a correct escalation verifies.
 
     This is deterministic *domain* verification only. It does NOT establish that a
     genuine agent run produced the evidence or that mandatory tools were actually
@@ -861,8 +1008,12 @@ def verify_receipt(
         return VerificationStatus.REJECTED
 
     # Recompute the authoritative evaluation and validate the retrieval ledger;
-    # bad, mismatched or contradictory evidence rejects.
+    # bad, mismatched or contradictory evidence rejects. The supplied request and
+    # typed evidence are first bound to the snapshot, so a receipt cannot be
+    # verified with one snapshot's version hashes while carrying stale/modified
+    # data from another (invalid snapshot combinations fail safely here).
     try:
+        _bind_inputs_to_snapshot(request, evidence, snapshot)
         authoritative = evaluate(request, evidence, catalogue)
         validate_retrieval_ledger(request, evidence)
     except (EvidenceIntegrityError, TypeError):
@@ -919,6 +1070,10 @@ def build_receipt(
     is validated before construction.
     """
     catalogue = snapshot.catalogue
+    # Bind the request and typed evidence to this snapshot before building, so the
+    # stamped version hashes always describe the data actually evaluated. Stale,
+    # foreign or modified inputs raise EvidenceIntegrityError (never a receipt).
+    _bind_inputs_to_snapshot(request, evidence, snapshot)
     evaluation = evaluate(request, evidence, catalogue)
     validate_retrieval_ledger(request, evidence)
     receipt = DecisionReceipt(

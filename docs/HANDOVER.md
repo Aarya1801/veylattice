@@ -32,13 +32,18 @@ Non-negotiables:
 - **Phase 0 (planning docs)** and **Phase 1 (foundation/tooling)**: complete and committed.
 - **Phase 2 (domain and data layer)**: implemented. Codex reviewed `2225a67` (6×P1,
   1×P2) → corrected in `0dbb975`; Codex re-reviewed `0dbb975`, **confirmed the seven
-  original findings resolved**, and raised **two further P1 defects** (snapshot/version
-  provenance, retrieval-ledger consistency). Those are now corrected too (see
-  `docs/reviews/PHASE_2.md`). **A follow-up Codex re-review of the P1 #8/#9 corrections
-  is PENDING** — do not treat them as independently verified.
-- **Local verification after corrections:** `uv lock --check`, `uv sync --locked`,
-  `uv run ruff check .`, `uv run ruff format --check .` all pass; **`uv run pytest -q` = 108 passed**.
-  All eight canonical scenarios still match the unchanged oracle.
+  original findings resolved**, and raised **two further P1 defects** (#8 snapshot/
+  version provenance, #9 retrieval-ledger consistency), corrected in `c2d1a58`. Codex
+  then re-reviewed `c2d1a58`: **finding #9 independently resolved**, but **finding #8
+  only partially resolved** — a residual snapshot-binding defect (receipt `request`/
+  `evidence` not bound to the snapshot supplying the version hashes). The owner
+  authorised correcting only that residual defect; it is now corrected in the working
+  tree (see `docs/reviews/PHASE_2.md`). **Independent re-review of this residual
+  correction is PENDING** — do not treat it as independently verified.
+- **Local verification after the residual correction:** `uv lock --check`,
+  `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` all pass;
+  **`uv run pytest -q` = 117 passed** (108 + 9 new); `git diff --check` clean.
+  All eight canonical scenarios and check statuses still match the unchanged oracle.
 - **Phases 3–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -94,7 +99,16 @@ Records (frozen, `extra="forbid"`, strict scalar fields): `Supplier`, `PurchaseO
 - `PolicyCatalogue(data_dir=None)`: `.policy_id(wf)`, `.version(wf)`, `.label(wf, id)`,
   `.reference(wf, id)`, `.required_check_ids(wf)`; `default_catalogue()`.
 - Check ID constants (`FIN_*`, `IT_*`); `EvidenceIntegrityError`;
-  `Snapshot` (Protocol: `.catalogue`, `.fixture_version`); `PolicyCatalogue.content_hash`.
+  `Snapshot` (Protocol: `.catalogue`, `.fixture_version`, and the scoped reads
+  `.get_request`/`.get_entity`/`.get_related_records`); `PolicyCatalogue.content_hash`.
+- `_bind_inputs_to_snapshot(request, evidence, snapshot)` — shared internal guard run
+  at **both** receipt entry points. Retrieves the authoritative request from the
+  snapshot by ID and requires the supplied request's trusted case inputs/scope, and
+  every supplied typed record + related collection, to equal the snapshot's own scoped
+  records **by value** (order-independent). Rejects stale/foreign/modified/inconsistent
+  data (`EvidenceIntegrityError`; unknown-request/scoped-read failures convert to the
+  same so verification fails safely). It establishes domain consistency only and never
+  replaces or populates the agent's observed retrieval ledger.
 - `evaluate(request, evidence, catalogue=None) -> PolicyEvaluation` — validates
   evidence identities against case inputs first (raises `EvidenceIntegrityError`).
 - `validate_retrieval_ledger(request, evidence)` — raises `EvidenceIntegrityError` if a
@@ -155,6 +169,11 @@ through `FixtureRepository` directly.
   These are bound to the **one snapshot** (the `FixtureRepository`) that supplied the
   evaluation — hashes are computed from the exact loaded bytes and retained, never
   re-read from a path — so a receipt verifies only against a matching snapshot.
+  **Receipt inputs are also bound to that snapshot** (`_bind_inputs_to_snapshot`): the
+  supplied request and typed evidence must equal the snapshot's own scoped records by
+  value, so stale/modified/foreign data cannot be stamped with (or verified under)
+  another snapshot's provenance even when it yields the same outcome (Codex P1 #8
+  residual).
 - **Oracle isolation.** `expected_results.json` is loaded only by
   `evaluation.load_expected_results` and is never referenced by `repository`/`policies`/
   `models`. Do not wire it into any scoped read, tool, or the agent's prompt.
@@ -181,15 +200,17 @@ into the agent's system prompt or runtime context.**
 ## 7. Known limitations and deferred work
 - Implemented: domain models, fixtures, scoped repository, deterministic policy
   engines, Decision Receipt model + authoritative, snapshot-bound verification with
-  retrieval-ledger validation, config helpers, SQLite schema (with composite FKs) +
-  seeding, oracle loader, 108 offline tests.
+  retrieval-ledger validation and request/evidence snapshot binding, config helpers,
+  SQLite schema (with composite FKs) + seeding, oracle loader, 117 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT prove a genuine agent run, mandatory tool activity, or evidence provenance.
   **Phase 3 must additionally verify the current-investigation retrieval ledger,
   mandatory tool activity, evidence references and the final recommendation against
   observed execution.**
-- **A follow-up independent (Codex) re-review of the P1 #8/#9 corrections is PENDING**
-  (Codex has confirmed the original seven findings at `0dbb975`).
+- **A follow-up independent (Codex) re-review of the P1 #8 residual snapshot-binding
+  correction is PENDING.** Codex has confirmed the original seven findings (at
+  `0dbb975`) and, at `c2d1a58`, finding #9 resolved and finding #8 only partially
+  resolved; the residual fix in the working tree is not yet independently verified.
 - Deferred: agent engine + five tools + verification gate (Phase 3); approval service,
   state machine, atomic decision/action recording, restart recovery (Phase 4); UI
   (Phase 5); live evaluation (Phase 6); release assets (Phase 7).

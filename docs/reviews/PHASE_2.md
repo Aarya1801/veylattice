@@ -213,7 +213,83 @@ canonical scenarios and their individual check statuses still match the unchange
 oracle. No dependencies added; frozen planning documents, canonical fixtures and the
 oracle unchanged.
 
+## Independent re-review of `c2d1a58`
+Codex independently reviewed corrective commit
+`c2d1a58` (the P1 #8 / #9 corrections). It independently ran the suite
+(**108 passing tests**), reproduced all **eight** canonical outcomes and individual
+check statuses against the unchanged oracle, and confirmed the **original seven
+findings remain resolved**. Its verdict on the two further defects:
+
+- **Finding #9 (retrieval-ledger consistency): independently resolved.**
+- **Finding #8 (snapshot/version integrity): partially unresolved** — a residual
+  snapshot-binding defect remained (below). The owner authorised correcting only
+  that residual defect, within Phase 2.
+
+## P1 #8 (residual) — Receipt inputs not bound to the snapshot
+- **Root cause:** `build_receipt(request, evidence, snapshot)` and
+  `verify_receipt(receipt, request, evidence, snapshot)` took the `request` and
+  typed `evidence` as independent objects while stamping / comparing the version
+  hashes from `snapshot`. Nothing required those objects to actually come from
+  that snapshot, so a receipt could carry one snapshot's provenance over another
+  snapshot's (or a modified) data. Codex reproduced three variants:
+  1. **Stale evidence.** Load FIN-003 from snapshot A; change the PO amount and
+     load snapshot B; supply A's evidence while building/verifying under B. The
+     receipt took B's fixture hash over A's (stale) outcome.
+  2. **Stale request.** Change the trusted request amount and reload; supply the
+     old request with current evidence; the receipt verified under the current
+     snapshot's hash.
+  3. **Replaced fixture hash.** Swap an old receipt's `fixture_version` for the
+     new snapshot's hash and supply the stale evidence; reverification passed.
+- **Correction:** a single shared guard, `policies._bind_inputs_to_snapshot`,
+  runs at **both** receipt entry points (inside `build_receipt` before assembly,
+  and inside `verify_receipt`'s recompute block). It:
+  - retrieves the authoritative request from the snapshot by request ID and
+    requires the supplied request's trusted content (workflow, finance/IT case
+    inputs, `allowed_references`) to equal it — untrusted/presentational fields
+    (`request_text`, `subject`, `department`, lifecycle `state`) are deliberately
+    not bound, as they drive neither the deterministic evaluation nor scope;
+  - requires every supplied typed business record (supplier/PO, employee/
+    software/licence) and related collection (invoice history, approvals) to
+    equal — **by value, order-independently** — the snapshot's own scoped records
+    obtained through the existing `get_entity` / `get_related_records` reads;
+  - rejects stale, foreign, modified or inconsistent data via
+    `EvidenceIntegrityError`, so `build_receipt` refuses to produce a receipt and
+    `verify_receipt` returns `REJECTED`; unknown-request / scoped-read failures
+    are converted to the same rejection (invalid snapshot combinations fail
+    safely, never raising out of `verify_receipt`).
+  The test is content equality, **not** record IDs, supplied hashes, object
+  identity or the resulting policy outcome; equal-but-distinct Python objects are
+  accepted. The existing retrieval-ledger consistency checks are preserved and
+  run unchanged. The authoritative snapshot reads establish *domain* data
+  consistency only — they never replace, populate or fabricate the agent's
+  observed retrieval ledger (`evidence.retrieval`); actual tool-call provenance
+  remains a Phase 3 obligation.
+- The `policies.Snapshot` protocol was extended with the already-present
+  `get_request` / `get_entity` / `get_related_records` reads (`FixtureRepository`
+  satisfies it unchanged). Public signatures of `build_receipt` / `verify_receipt`
+  are unchanged; snapshot hashing was not redesigned and no existing verification
+  was weakened.
+- **Tests (new):** `test_matching_snapshot_binding_accepts_equivalent_objects`,
+  `test_it_matching_snapshot_binding_verifies`,
+  `test_stale_typed_evidence_rejected_on_build`,
+  `test_old_receipt_with_replaced_fixture_hash_rejected`,
+  `test_stale_request_rejected_on_both_paths`,
+  `test_binding_rejects_modified_record_retaining_identifier`,
+  `test_binding_rejects_stale_record_with_same_outcome`,
+  `test_it_stale_typed_evidence_rejected_on_both_paths`,
+  `test_verify_fails_safely_for_request_absent_from_snapshot`. Each reproduction
+  was confirmed load-bearing (it succeeds / verifies with the guard neutralised).
+
+### Post-correction verification (local)
+`uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+`uv run ruff format --check .` pass; `uv run pytest -q` → **117 passed** (108 + 9
+new); `git diff --check` clean. All eight canonical scenarios and their individual
+check statuses still match the unchanged oracle. No dependencies added; frozen
+planning documents, canonical fixtures and the oracle unchanged.
+
 ## Follow-up independent verification
-**PENDING.** Codex has confirmed the original seven findings (at `0dbb975`) but has
-**not** yet re-reviewed the P1 #8 / #9 corrections. This record must not claim those
-two corrections are independently verified until a follow-up review occurs.
+**PENDING.** Codex has confirmed the original seven findings (at `0dbb975`) and,
+at `c2d1a58`, independently confirmed finding #9 resolved and finding #8 only
+partially resolved. The residual snapshot-binding correction above has **not** yet
+been independently re-reviewed; this record must not claim it is independently
+verified until a follow-up review occurs.

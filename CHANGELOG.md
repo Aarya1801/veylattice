@@ -1,5 +1,44 @@
 # Changelog
 ## Unreleased
+### Phase 2 — Residual snapshot-binding correction (Codex P1 #8)
+Correction for the residual snapshot-binding defect from Codex's independent
+re-review of commit `c2d1a58`, which confirmed 108 passing tests, all eight
+canonical scenarios, the original seven findings resolved and **finding #9 fully
+resolved**, but found **finding #8 only partially resolved**. See
+`docs/reviews/PHASE_2.md`. No dependencies/workflows/features added; frozen
+planning docs, canonical fixtures and oracle unchanged. Snapshot hashing was not
+redesigned and no existing verification was weakened.
+- **Receipt inputs bound to the snapshot (P1 #8 residual):** `build_receipt` and
+  `verify_receipt` previously accepted the `request` and typed `evidence` objects
+  independently of the `snapshot` supplying the version hashes, so stale, modified
+  or foreign data could be stamped with (or verified under) another snapshot's
+  provenance. A shared guard `policies._bind_inputs_to_snapshot` now runs at both
+  entry points: it retrieves the authoritative request from the snapshot by ID and
+  requires the supplied request's trusted case inputs/scope, and every supplied
+  typed business record and related collection, to equal the snapshot's own scoped
+  records **by value** (order-independent; via the existing `get_entity`/
+  `get_related_records` reads). Mismatches raise `EvidenceIntegrityError`
+  (`build_receipt` refuses; `verify_receipt` → `REJECTED`); unknown-request and
+  scoped-read failures convert to the same rejection (invalid snapshot combinations
+  fail safely). The test is content equality, not record IDs, hashes, object
+  identity or the resulting outcome. Existing retrieval-ledger checks are preserved;
+  the agent's observed ledger is never replaced or populated from the snapshot
+  (tool-call provenance stays Phase 3).
+- `policies.Snapshot` protocol extended with the already-present
+  `get_request`/`get_entity`/`get_related_records` reads; `build_receipt`/
+  `verify_receipt` public signatures unchanged.
+- Added nine regression tests (stale typed evidence, stale request, replaced
+  fixture hash, modified record retaining its identifier, stale data with an
+  identical outcome, matching-snapshot construction/verification, the IT
+  equivalent, and safe failure for a request absent from the snapshot), covering
+  both construction and verification paths. Each reproduction was confirmed
+  load-bearing with the guard neutralised.
+- Updated `docs/reviews/PHASE_2.md` and `docs/HANDOVER.md`.
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest -q` = **117 passed**;
+  `git diff --check` clean; all eight canonical scenarios and check statuses still
+  match the unchanged oracle. Independent re-review of this fix remains **pending**.
+
 ### Phase 2 — Follow-up review corrections (Codex)
 Corrections for two further P1 findings from Codex's re-review of commit `0dbb975`
 (which confirmed the original seven findings resolved). See `docs/reviews/PHASE_2.md`.

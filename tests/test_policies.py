@@ -771,3 +771,177 @@ def test_it_retrieval_claiming_empty_approval_retrieved_is_rejected(
     bad = _tamper_retrieval(evidence, "manager_approval", status=EvidenceStatus.RETRIEVED)
     with pytest.raises(policies.EvidenceIntegrityError):
         policies.build_receipt(request, bad, repo, proposed_action=Outcome.REQUEST_MANAGER_APPROVAL)
+
+
+# -- snapshot binding of request + typed evidence (Codex P1 #8 residual) ---- #
+#
+# build_receipt / verify_receipt stamp version hashes from the snapshot, but the
+# request and typed evidence must *also* be bound to that snapshot, or stale /
+# modified / foreign data can be stamped with (or verified under) another
+# snapshot's provenance. These tests cover both entry points; the binding is by
+# value (not record ID, supplied hash, object identity or resulting outcome).
+
+
+def _changed_fixture_snapshot(dest, mutate) -> FixtureRepository:
+    """Copy the canonical fixtures into ``dest``, mutate ``finance.json`` via
+    ``mutate(finance_dict)``, and load the result as an independent snapshot."""
+    _fixture_copy(dest)
+    finance = json.loads((dest / config.FINANCE_FILE).read_text(encoding="utf-8"))
+    mutate(finance)
+    (dest / config.FINANCE_FILE).write_text(json.dumps(finance), encoding="utf-8")
+    return FixtureRepository(dest)
+
+
+def test_matching_snapshot_binding_accepts_equivalent_objects(repo: FixtureRepository) -> None:
+    # Valid matching-snapshot construction and verification, including fresh,
+    # equal-but-distinct request/evidence objects (binding is by value).
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    assert receipt.verification_status == VerificationStatus.VERIFIED
+
+    evidence2 = repo.collect_case_evidence("FIN-003")
+    assert evidence2 is not evidence
+    assert policies.verify_receipt(receipt, request, evidence2, repo) == VerificationStatus.VERIFIED
+
+
+def test_it_matching_snapshot_binding_verifies(repo: FixtureRepository) -> None:
+    request = repo.get_request("IT-001")
+    evidence = repo.collect_case_evidence("IT-001")
+    receipt = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.ROUTE_TO_FULFILMENT
+    )
+    assert receipt.verification_status == VerificationStatus.VERIFIED
+    assert policies.verify_receipt(receipt, request, evidence, repo) == VerificationStatus.VERIFIED
+
+
+def test_stale_typed_evidence_rejected_on_build(repo: FixtureRepository, tmp_path) -> None:
+    # Reproduction 1: snapshot A's evidence (changed PO amount) stamped under the
+    # current snapshot (repo) must be refused at construction.
+    def bump_po(finance):
+        for po in finance["purchase_orders"]:
+            if po["purchase_order_id"] == "PO-2102":
+                po["amount_minor"] = 123456
+
+    snap_a = _changed_fixture_snapshot(tmp_path, bump_po)
+    request_a = snap_a.get_request("FIN-003")  # requests.json unchanged → equal request
+    evidence_a = snap_a.collect_case_evidence("FIN-003")  # carries the stale PO amount
+    assert evidence_a.purchase_order != repo.collect_case_evidence("FIN-003").purchase_order
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(request_a, evidence_a, repo)
+
+
+def test_old_receipt_with_replaced_fixture_hash_rejected(repo: FixtureRepository, tmp_path) -> None:
+    # Reproduction 3: a receipt built against snapshot A, with its fixture hash
+    # swapped for the current snapshot's, must not reverify once the stale A
+    # evidence is supplied against the current snapshot.
+    def bump_po(finance):
+        for po in finance["purchase_orders"]:
+            if po["purchase_order_id"] == "PO-2102":
+                po["amount_minor"] = 123456
+
+    snap_a = _changed_fixture_snapshot(tmp_path, bump_po)
+    request_a = snap_a.get_request("FIN-003")
+    evidence_a = snap_a.collect_case_evidence("FIN-003")
+    # Snapshot A's PO amount no longer matches the invoice → clarification there.
+    receipt_a = policies.build_receipt(
+        request_a, evidence_a, snap_a, proposed_action=Outcome.REQUEST_CLARIFICATION
+    )
+    forged = receipt_a.model_copy(update={"fixture_version": repo.fixture_version})
+    assert policies.verify_receipt(forged, request_a, evidence_a, repo) == (
+        VerificationStatus.REJECTED
+    )
+
+
+def test_stale_request_rejected_on_both_paths(repo: FixtureRepository) -> None:
+    # Reproduction 2: a modified trusted request (changed invoice amount) supplied
+    # with current evidence must be refused on build and fail verification.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    stale_inputs = request.finance_inputs.model_copy(
+        update={"amount_minor": request.finance_inputs.amount_minor + 500}
+    )
+    stale_request = request.model_copy(update={"finance_inputs": stale_inputs})
+
+    # Build path: without binding this would silently produce a (different) receipt.
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(stale_request, evidence, repo)
+
+    # Verify path: a genuine receipt must not verify against the stale request.
+    good = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    assert policies.verify_receipt(good, stale_request, evidence, repo) == (
+        VerificationStatus.REJECTED
+    )
+
+
+def test_binding_rejects_modified_record_retaining_identifier(repo: FixtureRepository) -> None:
+    # A typed record whose IDENTIFIER is unchanged but whose content differs must
+    # be rejected — binding does not merely compare record IDs.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    stale_po = evidence.purchase_order.model_copy(
+        update={"amount_minor": evidence.purchase_order.amount_minor + 1}
+    )
+    assert stale_po.purchase_order_id == evidence.purchase_order.purchase_order_id
+    stale = evidence.model_copy(update={"purchase_order": stale_po})
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(
+            request, stale, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+        )
+
+
+def test_binding_rejects_stale_record_with_same_outcome(repo: FixtureRepository) -> None:
+    # Modify a field no check reads (supplier name): the outcome is identical, yet
+    # the typed record no longer matches the snapshot. Binding must still reject —
+    # it does not compare resulting policy outcomes.
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    baseline = policies.evaluate(request, evidence, repo.catalogue).allowed_outcome
+    stale_supplier = evidence.supplier.model_copy(
+        update={"name": evidence.supplier.name + " (stale)"}
+    )
+    stale = evidence.model_copy(update={"supplier": stale_supplier})
+    # The stale evidence still evaluates to the same outcome...
+    assert policies.evaluate(request, stale, repo.catalogue).allowed_outcome == baseline
+    # ...but construction is refused because the record is not the snapshot's.
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(request, stale, repo, proposed_action=baseline)
+
+
+def test_it_stale_typed_evidence_rejected_on_both_paths(repo: FixtureRepository) -> None:
+    # Equivalent snapshot-binding protection for IT cases, on build and verify.
+    request = repo.get_request("IT-001")
+    evidence = repo.collect_case_evidence("IT-001")
+    stale_employee = evidence.employee.model_copy(
+        update={"role": evidence.employee.role + "-stale"}
+    )
+    assert stale_employee.employee_id == evidence.employee.employee_id
+    stale = evidence.model_copy(update={"employee": stale_employee})
+
+    with pytest.raises(policies.EvidenceIntegrityError):
+        policies.build_receipt(request, stale, repo, proposed_action=Outcome.ROUTE_TO_FULFILMENT)
+
+    good = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.ROUTE_TO_FULFILMENT
+    )
+    assert policies.verify_receipt(good, request, stale, repo) == VerificationStatus.REJECTED
+
+
+def test_verify_fails_safely_for_request_absent_from_snapshot(repo: FixtureRepository) -> None:
+    # Invalid snapshot combination: a receipt/request for an ID the snapshot does
+    # not contain must REJECT, not raise (fail safely).
+    request = repo.get_request("FIN-003")
+    evidence = repo.collect_case_evidence("FIN-003")
+    receipt = policies.build_receipt(
+        request, evidence, repo, proposed_action=Outcome.MARK_READY_FOR_PROCESSING
+    )
+    unknown_id = "FIN-999"
+    foreign_request = request.model_copy(update={"request_id": unknown_id})
+    foreign_receipt = receipt.model_copy(update={"request_id": unknown_id})
+    assert policies.verify_receipt(foreign_receipt, foreign_request, evidence, repo) == (
+        VerificationStatus.REJECTED
+    )
