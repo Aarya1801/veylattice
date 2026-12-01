@@ -340,18 +340,35 @@ def _response_from_sdk(message: Any) -> ModelResponse:
     return response
 
 
+def _validate_usage(usage: ModelUsage) -> None:
+    """Reject malformed reported usage before it is accumulated.
+
+    Each reported token count must be a non-negative plain integer. ``bool`` is a
+    subclass of ``int`` and is rejected explicitly, as are strings and other
+    non-integers; ``None`` means unknown and is allowed. Raising before
+    accumulation keeps usage accounting from being contaminated by a bad response.
+    """
+    for value in (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens,
+    ):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise MalformedResponseError("usage has a negative, boolean or non-integer token count")
+
+
 def _validate_response(response: ModelResponse) -> None:
     """Reject a structurally malformed response before any tool is dispatched.
 
     Enforced at the orchestration boundary too (so preconstructed responses from a
-    test double are checked as well as SDK-normalised ones): usage integers are
-    non-negative, and every tool-use block has a non-empty, bounded, unique ID and
-    a non-empty, bounded name over a mapping input.
+    test double are checked as well as SDK-normalised ones): usage token counts are
+    non-negative plain integers, and every tool-use block has a non-empty, bounded,
+    unique ID and a non-empty, bounded name over a mapping input.
     """
-    u = response.usage
-    for value in (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_creation_tokens):
-        if value is not None and (not isinstance(value, int) or value < 0):
-            raise MalformedResponseError("usage contains a negative or non-integer token count")
+    _validate_usage(response.usage)
 
     seen_ids: set[str] = set()
     for block in response.content:
@@ -764,6 +781,16 @@ class Investigator:
                 raise _Terminate(
                     FailureReason.PROVIDER_ERROR, f"unexpected transport error: {exc}"
                 ) from exc
+
+            # P2-3: validate reported usage BEFORE accumulating it, so a malformed
+            # response fails with MALFORMED_RESPONSE (no dispatch, no uncaught
+            # exception) and never contaminates the usage accounting. Valid usage is
+            # still accounted even when the response is later rejected (e.g. a late
+            # response that then trips the deadline).
+            try:
+                _validate_usage(response.usage)
+            except MalformedResponseError as exc:
+                raise _Terminate(FailureReason.MALFORMED_RESPONSE, str(exc)) from exc
 
             run.usage.add(response.usage)
             return response

@@ -1087,16 +1087,62 @@ def test_duplicate_tool_use_ids_rejected_at_orchestration(repo: FixtureRepositor
     assert result.receipt is None
 
 
-def test_negative_usage_rejected_at_orchestration(repo: FixtureRepository) -> None:
+@pytest.mark.parametrize("bad_value", [-5, "100", True, 2.5])
+def test_malformed_usage_rejected_at_orchestration(repo: FixtureRepository, bad_value) -> None:
+    # Malformed usage must fail with MALFORMED_RESPONSE, with no tool dispatched and
+    # no contamination of the usage accounting (it is validated before accumulation).
     bad = ModelResponse(
         stop_reason="tool_use",
         content=(ToolUseBlock(id="t1", name="get_policy", input={}),),
-        usage=ModelUsage(input_tokens=-5, output_tokens=1),
+        usage=ModelUsage(input_tokens=bad_value, output_tokens=1),
     )
     transport = CallableTransport(_sequence([bad]))
     result = _investigator(repo, transport).investigate("FIN-003")
     assert not result.succeeded
     assert result.failure.reason is FailureReason.MALFORMED_RESPONSE
+    assert result.receipt is None
+    assert result.tool_invocations == 0  # rejected before any dispatch
+    assert result.usage["input_tokens"] == 0  # accounting not contaminated
+
+
+def test_malformed_usage_does_not_contaminate_prior_accounting(repo: FixtureRepository) -> None:
+    # A valid first turn is accounted; a later malformed-usage response is rejected
+    # without adding its (invalid) usage to the running total.
+    good = _tool_use("get_policy", {}, usage=ModelUsage(input_tokens=100, output_tokens=20))
+    bad = ModelResponse(
+        stop_reason="tool_use",
+        content=(ToolUseBlock(id="t2", name="get_policy", input={}),),
+        usage=ModelUsage(input_tokens=-1, output_tokens=5),
+    )
+    transport = CallableTransport(_sequence([good, bad]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.MALFORMED_RESPONSE
+    assert result.usage["input_tokens"] == 100  # only the valid first turn counted
+    assert result.tool_invocations == 1  # only the first get_policy dispatched
+
+
+def test_valid_usage_on_late_response_is_still_accounted(repo: FixtureRepository) -> None:
+    # A late (deadline-busting) response with VALID usage still has its usage
+    # accounted before the deadline terminates the run.
+    clock = Clock()
+    request = repo.get_request("FIN-003")
+    reactive = Reactive(request)
+
+    def responder(req):
+        resp = reactive(req)
+        blocks = resp.tool_use_blocks()
+        if blocks and blocks[0].name == "submit_recommendation":
+            clock.advance(200.0)
+        return resp
+
+    transport = CallableTransport(responder)
+    result = _investigator(repo, transport, now=clock, deadline_seconds=120.0).investigate(
+        "FIN-003"
+    )
+    assert result.failure.reason is FailureReason.DEADLINE_EXCEEDED
+    # Every model attempt (including the late one) reported 100 input tokens.
+    assert result.usage["input_tokens"] == 100 * result.model_attempts
 
 
 def test_duplicate_tool_use_ids_rejected_at_sdk_adapter() -> None:
@@ -1116,6 +1162,15 @@ def test_unsupported_block_rejected_at_sdk_adapter() -> None:
 
 def test_non_mapping_tool_input_rejected_at_sdk_adapter() -> None:
     msg = _FakeMessage(content=[_Blk(type="tool_use", id="t1", name="get_policy", input="oops")])
+    transport = agent.AnthropicTransport(_FakeClient(response=msg))
+    with pytest.raises(agent.MalformedResponseError):
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+
+
+@pytest.mark.parametrize("bad_value", [-1, "5", True, 1.5])
+def test_malformed_usage_rejected_at_sdk_adapter(bad_value) -> None:
+    content = [_Blk(type="tool_use", id="t1", name="get_policy", input={})]
+    msg = _FakeMessage(content=content, usage=_FakeUsage(input_tokens=bad_value))
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
     with pytest.raises(agent.MalformedResponseError):
         transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)

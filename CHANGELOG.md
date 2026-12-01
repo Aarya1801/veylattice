@@ -1,5 +1,34 @@
 # Changelog
 ## Unreleased
+### Phase 3 — Residual review corrections (Codex re-review of 050469f)
+A targeted independent re-review of `050469f` confirmed **six of eight findings
+resolved** (all four P1, plus P2-2 and P3-1), 236 tests passing and all eight
+canonical scenarios correct, and required **two residual corrections** (now applied,
+awaiting independent verification). No dependencies/workflows/features added; frozen
+planning docs, fixtures and the oracle unchanged; no live/paid call; the six resolved
+findings were not modified.
+- **P2-1 residual (`veylattice/tools.py`):** a finding's evidence-reference set must
+  now **equal** its cited check's canonical evidence set (was: be a subset), so
+  missing, partial, extra and unrelated citations are all rejected; the empty-set
+  rule (an empty canonical set admits only an empty citation) is preserved.
+- **P2-3 residual (`veylattice/agent.py`):** reported usage is validated by a shared
+  `_validate_usage` **before** it is accumulated (previously validated only after
+  accumulation at the boundary), and the check now rejects negative, string **and
+  boolean** token counts (`bool` is an `int` subclass and was previously accepted).
+  Malformed usage yields `malformed_response` with no dispatch, no uncaught exception
+  and no contaminated accounting; valid usage on a late response is still accounted
+  and deadline enforcement is unchanged.
+- **Tests:** +16 across `tests/test_tools.py` (exact-equality finding evidence —
+  exact/order-independent/missing/partial/extra/unrelated, and empty-canonical accept)
+  and `tests/test_agent.py` (malformed usage — negative/string/boolean/float — at the
+  orchestration and SDK-adapter boundaries, no-dispatch and uncontaminated accounting,
+  and valid-usage-on-late-response accounting).
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest` = **252 passed** (236 prior +
+  16); `git diff --check` clean; all eight canonical outcomes still match the
+  unchanged oracle. Independent verification of these two residual corrections remains
+  pending.
+
 ### Phase 3 — Independent review corrections (Codex)
 Corrections for eight findings (four P1, three P2, one P3) from the independent
 Codex review of `019057a..4c6537a` (see `docs/reviews/PHASE_3.md`). Codex confirmed

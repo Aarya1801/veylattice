@@ -571,8 +571,58 @@ def test_submit_with_stale_validation_denied(repo: FixtureRepository) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Phase 3 review P2-1: findings may only cite their own check's evidence
+# Phase 3 review P2-1: a finding's evidence set must EQUAL the cited check's
+# canonical evidence set (not merely be a subset).
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("refs", "accepted"),
+    [
+        (["INV-1042", "PO-2081"], True),  # exact match of the canonical set
+        (["PO-2081", "INV-1042"], True),  # order-independent exact match
+        ([], False),  # missing (none cited for a check that requires evidence)
+        (["INV-1042"], False),  # partial (a proper subset)
+        (["INV-1042", "PO-2081", "SUP-014"], False),  # extra reference added
+        (["SUP-014"], False),  # unrelated but globally valid reference
+    ],
+)
+def test_finding_evidence_must_equal_canonical(
+    repo: FixtureRepository, refs: list[str], accepted: bool
+) -> None:
+    # FIN-001's only failing check is FIN_AMOUNT_MATCH, canonical {INV-1042, PO-2081}.
+    session = ToolSession(repo, "FIN-001")
+    _fully_investigate(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    findings = _findings_for_all_failures(validate_content)
+    for finding in findings:
+        if finding["check_id"] == "FIN_AMOUNT_MATCH":
+            finding["evidence_refs"] = refs
+    result = session.dispatch(
+        "submit_recommendation", _submit_args(session, validate_content, findings=findings)
+    )
+    if accepted:
+        assert result.ok, result.content
+    else:
+        assert result.is_error
+        assert result.content["error"] == tools.INVALID_FINDING
+
+
+def test_finding_for_empty_canonical_accepts_empty_citation(repo: FixtureRepository) -> None:
+    # FIN-004's FIN_PO_SUPPLIER_MATCH is BLOCKED with an empty canonical evidence
+    # set: a finding that cites no evidence (the exact empty set) is accepted.
+    session = ToolSession(repo, "FIN-004")
+    _fully_investigate(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    blocked = next(
+        c for c in validate_content["checks"] if c["check_id"] == "FIN_PO_SUPPLIER_MATCH"
+    )
+    assert blocked["status"] == "blocked" and blocked["evidence_refs"] == []
+    findings = _findings_for_all_failures(validate_content)  # cites [] for that check
+    result = session.dispatch(
+        "submit_recommendation", _submit_args(session, validate_content, findings=findings)
+    )
+    assert result.ok, result.content
 
 
 def test_finding_citing_unrelated_case_evidence_denied(repo: FixtureRepository) -> None:

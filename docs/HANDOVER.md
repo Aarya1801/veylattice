@@ -63,12 +63,11 @@ Non-negotiables:
   (`policies.build_receipt`). **Offline only: no live API call, no approval
   service, no UI. Stopped at the Phase 3B checkpoint; not committed (awaiting owner
   approval).**
-- **Phase 3 independent review — CORRECTIONS APPLIED (re-verification pending, not
-  committed).** Codex independently reviewed `019057a..4c6537a` and returned
-  **FAIL — CORRECTIONS REQUIRED** (four P1, three P2, one P3; 212 tests and all eight
-  scenarios passed). All eight findings were corrected under owner authorisation
-  within Phase 3 (no frozen-doc/fixture/oracle/dependency/architecture changes): P1-1
-  mandatory `get_policy` + current `validate_request` before a recommendation (new
+- **Phase 3 independent review — CORRECTIONS APPLIED (not committed).** Codex
+  reviewed `019057a..4c6537a` and returned **FAIL** (four P1, three P2, one P3; 212
+  tests and all eight scenarios passed); all eight were corrected under owner
+  authorisation within Phase 3 (no frozen-doc/fixture/oracle/dependency/architecture
+  changes): P1-1 mandatory `get_policy` + current `validate_request` (new
   `RetrievalLedger.revision`, `ToolSession.policy_retrieved`/`validation_is_current`,
   `policy_not_retrieved`/`validation_not_current` errors); P1-2 investigation-wide
   transient retry; P1-3 deadline rechecks after each provider return, between
@@ -76,8 +75,15 @@ Non-negotiables:
   reject-all-after-accept; P2-1 per-check finding evidence; P2-2 installed-SDK error
   classification (408/409/429/5xx + `RetryableError`); P2-3 malformed-response
   validation at adapter + orchestration boundaries; P3-1 non-tautological provenance
-  test. `uv run pytest` = **236 passed** (+24). See `docs/reviews/PHASE_3.md`.
-  **Independent re-verification remains pending.**
+  test.
+  - **Re-review of the corrections commit `050469f` (targeted):** **six of eight
+    findings independently resolved** (all four P1, plus P2-2 and P3-1), 236 tests and
+    all eight scenarios passed, no unrelated regressions. **Two residual corrections**
+    applied (owner-authorised; the six resolved findings untouched), **awaiting
+    independent verification:** P2-1 now requires the finding evidence set to **equal**
+    (not merely subset) the cited check's canonical set; P2-3 now validates usage
+    **before** accumulation and rejects negative/string/**boolean** counts. `uv run
+    pytest` = **252 passed** (+16). See `docs/reviews/PHASE_3.md`.
 - **Phase 3C (API integration readiness) — IMPLEMENTED (review corrections applied,
   not committed).** Offline readiness only; **no live/paid call has been made.** SDK/
   model compatibility is now verified offline against `anthropic` 2.14.0 and
@@ -210,8 +216,9 @@ constants (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `SCOPE_DENIED`,
   prior successful `get_policy` (`policy_not_retrieved`) and a `validate_request`
   that is current against the retrieval ledger (`validation_not_current`; a
   successful `validate_request` is bound to `RetrievalLedger.revision`, which bumps
-  on every retrieval, so later retrieval makes it stale). Findings may cite only
-  their own check's canonical evidence (P2-1). Mutates no persistent state; builds
+  on every retrieval, so later retrieval makes it stale). Each finding's evidence
+  set must **equal** its cited check's canonical evidence set, order-independent
+  (P2-1; empty canonical set → empty citation). Mutates no persistent state; builds
   no receipt.
 
 **`veylattice/agent.py`** (Phase 3B) — offline-capable agent orchestration; no
@@ -241,9 +248,12 @@ now, run_id_factory, max_*...)` runs one bounded investigation via
   budget takes precedence over an in-response acceptance and every block after an
   acceptance is rejected without dispatch (P1-4); provider-error classification uses
   the installed SDK taxonomy incl. 408/409/429/5xx and `RetryableError` (P2-2); and a
-  shared `_validate_response` rejects malformed responses (duplicate/empty/oversized
-  tool-use ids, oversized names, non-mapping inputs, unsupported blocks, negative
-  usage) at both the adapter and orchestration boundaries → `MALFORMED_RESPONSE` (P2-3).
+  shared `_validate_response`/`_validate_usage` rejects malformed responses
+  (duplicate/empty/oversized tool-use ids, oversized names, non-mapping inputs,
+  unsupported blocks, and negative/string/boolean usage) at both the adapter and
+  orchestration boundaries → `MALFORMED_RESPONSE` (P2-3). Usage is validated **before**
+  accumulation, so malformed usage never contaminates accounting while valid usage on
+  a late response is still accounted.
 - On an accepted `submit_recommendation`, verifies against **observed** execution:
   the retrieval ledger must be complete from actual dispatch and (P1-1) the policy
   must have been retrieved and validation be current; evidence is rebuilt from the
@@ -346,8 +356,9 @@ into the agent's system prompt or runtime context.**
   investigator prompt (3B), and the API-integration readiness — SDK/model
   compatibility verified offline, live-transport factory with SDK retries disabled,
   application-local `.env` reading, and the owner-triggered one-case live smoke-test
-  command (3C), with the eight independent-review corrections applied. 236 offline
-  tests.
+  command (3C), with the eight independent-review corrections applied (six resolved at
+  the `050469f` re-review, two residual P2-1/P2-3 corrections awaiting verification).
+  252 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT by itself prove a genuine agent run. The Phase 3B loop now additionally verifies
   the current-investigation retrieval ledger (from actual dispatch), rebuilds evidence
@@ -364,11 +375,14 @@ into the agent's system prompt or runtime context.**
   `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
   regressions), and Phase 2 is formally accepted.
-- **Independent review of Phase 3 returned FAIL — CORRECTIONS APPLIED, re-verification
-  pending.** Codex reviewed `019057a..4c6537a` and raised four P1, three P2 and one P3
-  finding; all eight are corrected (see `docs/reviews/PHASE_3.md`), 236 tests pass, but
-  the corrections have not yet been independently re-verified. A further independent
-  review is also planned for Phase 6 (see §10).
+- **Independent review of Phase 3 returned FAIL — CORRECTIONS APPLIED.** Codex
+  reviewed `019057a..4c6537a` (four P1, three P2, one P3); all eight were corrected. A
+  targeted re-review of the corrections commit `050469f` independently resolved **six
+  of eight** findings (all four P1, plus P2-2 and P3-1) and required **two residual
+  corrections** (P2-1 exact-equality finding evidence; P2-3 validate-usage-before-
+  accumulation rejecting boolean/string/negative counts), now applied and **awaiting
+  independent verification**. 252 tests pass. See `docs/reviews/PHASE_3.md`. A further
+  independent review is also planned for Phase 6 (see §10).
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these

@@ -23,6 +23,25 @@ only, with the frozen specifications, fixtures, oracle, dependencies and
 architecture unchanged. All corrections landed on top of `4c6537a` (the original
 Phase 3 commits and their history are preserved).
 
+## Re-review and residual corrections
+A targeted independent re-review of the corrections commit `050469f` found **six of
+the eight findings fully resolved** (all four P1 findings, plus P2-2 and P3-1), 236
+tests independently passed, all eight canonical scenarios passed, and no unrelated
+material regressions. **Two residual corrections** were required and have since been
+applied (owner-authorised, Phase 3 only); they **await independent verification**:
+
+- **P2-1 (residual):** the finding evidence check required a *subset* of the cited
+  check's canonical evidence; it now requires the submitted evidence set to **equal**
+  the canonical set (missing/partial/extra/unrelated all rejected; the empty-set rule
+  is preserved). See the P2-1 entry below.
+- **P2-3 (residual):** reported usage was validated at the orchestration/adapter
+  boundary but **after** it had already been accumulated, and the integer check did
+  not reject booleans. Usage is now validated **before** accumulation and rejects
+  negative, string and boolean counts, so malformed usage yields `MALFORMED_RESPONSE`
+  without dispatch, uncaught exceptions or contaminated accounting; valid usage on a
+  late response is still accounted and deadline enforcement is unchanged. See the
+  P2-3 entry below.
+
 ## Findings, root causes and corrections
 
 ### P1-1 — Mandatory policy and validation tool activity not enforced
@@ -89,12 +108,17 @@ Phase 3 commits and their history are preserved).
   (every check's evidence plus every ledger record id), so a finding could cite any
   identifier from the case — e.g. a failed `FIN_AMOUNT_MATCH` citing only the
   supplier id.
-- **Correction (`veylattice/tools.py`):** each finding's evidence references are
-  now validated against its *cited check's* canonical evidence references, with an
-  explicit rule that a check whose canonical evidence set is empty (e.g. a blocked
-  dependency) admits no evidence citation.
-- **Regressions:** `test_finding_citing_unrelated_case_evidence_denied`,
-  `test_finding_for_empty_evidence_check_rejects_any_citation`.
+- **Correction (`veylattice/tools.py`):** each finding's evidence-reference set must
+  **equal** its *cited check's* canonical evidence set (order-independent) — a
+  missing, partial, extra or unrelated citation is rejected — with the explicit rule
+  that a check whose canonical evidence set is empty (e.g. a blocked dependency)
+  admits only an empty citation. (The first correction required only a subset; the
+  re-review required exact equality.)
+- **Regressions:** `test_tools.py::test_finding_evidence_must_equal_canonical`
+  (parametrised: exact match, order-independent match, missing, partial, extra,
+  unrelated-but-valid), `test_finding_for_empty_canonical_accepts_empty_citation`,
+  `test_finding_for_empty_evidence_check_rejects_any_citation`,
+  `test_finding_citing_unrelated_case_evidence_denied`.
 
 ### P2-2 — Installed-SDK timeout/retryable exceptions misclassified
 - **Root cause:** classification used a hard-coded name set plus `status >= 500`,
@@ -118,16 +142,25 @@ Phase 3 commits and their history are preserved).
   unsupported block types and negative usage could pass through to dispatch (six
   tool calls all sharing one id produced a verified receipt).
 - **Correction (`veylattice/agent.py`):** a shared `_validate_response` enforces
-  non-negative integer usage and unique, non-empty, bounded tool-use ids and
-  bounded names over mapping inputs; it runs at the SDK adapter boundary (also
-  rejecting unsupported block types and non-mapping raw inputs) and at the
-  orchestration boundary. A malformed payload fails the run explicitly with
-  `malformed_response` (distinct from `provider_error`).
+  valid usage and unique, non-empty, bounded tool-use ids and bounded names over
+  mapping inputs; it runs at the SDK adapter boundary (also rejecting unsupported
+  block types and non-mapping raw inputs) and at the orchestration boundary. A
+  malformed payload fails the run explicitly with `malformed_response` (distinct
+  from `provider_error`). **Residual (re-review):** usage is validated by a shared
+  `_validate_usage` **before** it is accumulated in `_invoke_model`, and the check
+  now rejects negative, string **and boolean** counts (`bool` is an `int` subclass
+  and was previously accepted). Malformed usage therefore yields `malformed_response`
+  with no dispatch, no uncaught exception and no contaminated accounting; valid usage
+  on a late response is still accounted, and deadline enforcement (P1-3) is unchanged.
 - **Regressions:** `test_duplicate_tool_use_ids_rejected_at_orchestration`,
-  `test_negative_usage_rejected_at_orchestration`,
+  `test_malformed_usage_rejected_at_orchestration` (negative/string/boolean/float, no
+  dispatch, uncontaminated accounting),
+  `test_malformed_usage_does_not_contaminate_prior_accounting`,
+  `test_valid_usage_on_late_response_is_still_accounted`,
   `test_duplicate_tool_use_ids_rejected_at_sdk_adapter`,
   `test_unsupported_block_rejected_at_sdk_adapter`,
   `test_non_mapping_tool_input_rejected_at_sdk_adapter`,
+  `test_malformed_usage_rejected_at_sdk_adapter` (negative/string/boolean/float),
   `test_malformed_response_through_adapter_fails_run`.
 
 ### P3-1 — Tautological evidence-provenance assertion
@@ -141,13 +174,18 @@ Phase 3 commits and their history are preserved).
 
 ## Verification after corrections (local)
 - `uv lock --check` — pass (55 packages); `uv sync --locked` — pass (54 checked).
-- `uv run ruff check .` — pass; `uv run ruff format --check .` — pass (31 files).
-- `uv run pytest -q` — **236 passed** (212 prior + 24 new/extended regressions).
+- `uv run ruff check .` — pass; `uv run ruff format --check .` — pass (32 files).
+- `uv run pytest` — **252 passed** (212 original + 24 first-round + 16 residual).
 - `git diff --check` — clean.
 - All eight canonical outcomes still match the unchanged oracle, end-to-end through
-  the agent loop. No live/paid API call was made; no credentials were read.
+  the agent loop (each explicitly confirmed). No live/paid API call was made; no
+  credentials were read.
 
 ## Status
-Corrections complete and gated locally. **Independent re-verification remains
-pending**, and no live provider claim is made. After re-verification, a live smoke
+- **Six of eight findings independently resolved** at the `050469f` re-review (all
+  four P1 findings, plus P2-2 and P3-1).
+- **Two residual corrections applied, awaiting independent verification:** P2-1
+  (exact-equality finding evidence) and P2-3 (validate usage before accumulation,
+  reject boolean/string/negative counts).
+Corrections complete and gated locally. No live provider claim is made; a live smoke
 test still requires explicit owner authorisation (see `docs/HANDOVER.md`).

@@ -786,8 +786,9 @@ class ToolSession:
                 f"unknown policy reference(s): {bad_refs}",
             )
 
-        # 6. Findings must cite real checks and only evidence that supports the
-        #    SPECIFIC cited check (not any evidence from the case), and every
+        # 6. Findings must cite real checks and their evidence set must EQUAL the
+        #    cited check's canonical evidence set (not merely be a subset) — so a
+        #    missing, partial, extra or unrelated citation is rejected, and every
         #    failed or blocked check must be represented. A check whose canonical
         #    evidence set is empty (e.g. a blocked dependency) admits no evidence
         #    references at all.
@@ -802,18 +803,14 @@ class ToolSession:
                     INVALID_FINDING,
                     f"finding cites unknown check_id {finding.check_id!r}",
                 )
-            allowed_for_check = canonical_evidence[finding.check_id]
-            bad_ev = [ref for ref in finding.evidence_refs if ref not in allowed_for_check]
-            if bad_ev:
-                detail = (
-                    "cites evidence that does not support this check"
-                    if allowed_for_check
-                    else "cites evidence but this check has no supporting evidence"
-                )
+            required = canonical_evidence[finding.check_id]
+            cited = frozenset(finding.evidence_refs)
+            if cited != required:
                 return _error(
                     SUBMIT_RECOMMENDATION,
                     INVALID_FINDING,
-                    f"finding for {finding.check_id!r} {detail}: {bad_ev}",
+                    f"finding for {finding.check_id!r} must cite exactly this check's "
+                    f"evidence {sorted(required)}, not {sorted(cited)}",
                 )
 
         cited = {f.check_id for f in args.findings}
