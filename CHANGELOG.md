@@ -1,5 +1,73 @@
 # Changelog
 ## Unreleased
+### Phase 3B — Offline-capable agent orchestration
+Second authorised portion of Phase 3: the bounded investigation loop that drives
+a Claude model through the five native tools and, on success, builds an
+authoritative Decision Receipt. **Offline only** — no live API integration,
+approval service, UI or subsequent phases; no paid calls; no new dependencies.
+Frozen planning docs, canonical fixtures and the evaluation oracle
+(`expected_results.json`, never read by the agent) are unchanged, and all Phase 2
+/ Phase 3A integrity guarantees are preserved.
+- **Provider-independent model interface (`veylattice/agent.py`):** a
+  `ModelTransport` protocol plus normalised, SDK-agnostic `ModelRequest` /
+  `ModelResponse` / `ModelUsage` / `ToolUseBlock` / `TextBlock` types. The loop
+  depends only on this seam; the single provider-specific binding
+  (`AnthropicTransport`) is dependency-injected and **never exercised offline**
+  (its live/SDK compatibility stays unverified until an owner-authorised smoke
+  test). SDK-side retries are the caller's responsibility (`max_retries=0`);
+  temperature/top_p/top_k are omitted and extended thinking is disabled;
+  thinking/reasoning blocks are never surfaced or stored.
+- **Bounded orchestration loop (`Investigator`):** `tool_choice={"type":"auto"}`
+  with genuinely dynamic dispatch of whatever tools the model selects (no
+  disguised fixed sequence). Correct conversation handling — the assistant
+  `tool_use` turn is appended verbatim (IDs preserved) and every call is answered
+  by a corresponding `tool_result` block (`is_error` flagged), including invalid
+  and budget-exhausted calls. Untrusted `request_text` is fenced as data in the
+  first user turn, never merged into the trusted system prompt.
+- **Investigator system prompt (`veylattice/prompts/investigator.md`):** trusted
+  instructions describing the five tools and the retrieve → `validate_request` →
+  `submit_recommendation` procedure. It states that request/record text is
+  untrusted, that the deterministic engine (not the model) decides the outcome,
+  and that absence is evidence. It contains no oracle, no expected outcomes and no
+  request identifiers (asserted by tests).
+- **Documented execution limits and explicit failures:** `MAX_MODEL_ATTEMPTS`=10
+  (incl. retries), `MAX_TOOL_INVOCATIONS`=12 (incl. invalid), max_tokens=1024/response,
+  `DEADLINE_SECONDS`=120 (per-call timeout bounded by remaining time), one
+  transient retry, and a 16k conservative (chars/4, disclosed) input preflight per
+  call. Termination is always explicit via a typed `FailureReason`
+  (`budget_preflight_exceeded`, `model_attempts_exhausted`,
+  `tool_invocations_exhausted`, `deadline_exceeded`, `provider_error`,
+  `malformed_response`, `no_recommendation`, `verification_failed`) — there is **no
+  silent synthetic/offline fallback** and **no free-text final success**.
+- **Execution traces and usage accounting:** an ordered `ToolCallTrace` of
+  observed tool calls (name, ok, duration, typed error code, safe detail — no
+  chain-of-thought), cumulative `UsageAccount` across attempts (unknown usage stays
+  unknown), an *estimated* (not billing-grade) cost from pricing dated 2026-11-27,
+  the peak estimated input, model-attempt/tool-invocation counts and elapsed time.
+- **Final verification against observed execution + receipt:** on an accepted
+  recommendation the loop re-confirms the retrieval ledger is complete from
+  *actual dispatch*, rebuilds typed evidence from the observed ledger (never
+  `collect_case_evidence`), re-validates it, recomputes the deterministic outcome
+  and requires the accepted outcome to equal it, then builds the Decision Receipt
+  through the existing authoritative snapshot interfaces (`policies.build_receipt`
+  with the `FixtureRepository` snapshot) and requires `VERIFIED`.
+- **Tests (`tests/test_agent.py`, +30):** scripted/reactive model doubles over the
+  transport seam. All eight canonical investigations succeed and reconstruct the
+  oracle outcome via the agent path; trace/usage/cost accounting; evidence
+  provenance from the observed ledger (FIN-004 `ABSENT` PO); dynamic `tool_choice`
+  and trusted/untrusted separation; prompt-injection resistance (FIN-004 resisted
+  then correctly escalated, and insisted → fails with no receipt); malformed
+  response, free-text final, unknown tool and invalid-argument recovery, premature
+  (incomplete) submission, unsupported/cross-workflow outcome; model-attempt,
+  tool-invocation, deadline and input-budget limits; permanent and
+  transient-then-retried and transient-twice provider errors; and unknown-usage
+  propagation. Static assertions confirm the agent never imports the oracle or
+  calls `collect_case_evidence`.
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest` = **194 passed** (164 prior
+  + 30 new); `git diff --check` clean. All eight canonical outcomes still match the
+  unchanged oracle, now also end-to-end through the agent loop.
+
 ### Phase 3 — Native tool schemas, scoped dispatch and retrieval ledger (first bounded portion)
 First authorised portion of Phase 3. Implements the agent's *tool surface* only;
 the model/orchestration loop, provider adapter, live API integration, UI and

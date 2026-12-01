@@ -43,20 +43,30 @@ Non-negotiables:
   `uv sync --locked`, `uv run ruff check .`, `uv run ruff format --check .` all pass;
   **`uv run pytest -q` = 117 passed**; `git diff --check` clean. All eight canonical
   scenarios and check statuses match the unchanged oracle.
-- **Phase 3 (agent) — FIRST BOUNDED PORTION IMPLEMENTED (not yet reviewed).** The
-  owner authorised only: the five native tool schemas, typed tool argument
-  validation, request-scoped tool dispatch foundations, the current-investigation
-  retrieval ledger, and offline unit tests. Delivered in `veylattice/tools.py`
-  (`ToolSession`, `RetrievalLedger`, strict arg models, `tool_schemas()`) with
-  `tests/test_tools.py` (+47). `uv run pytest` = **164 passed**; Ruff lint/format,
-  `uv lock --check`, `uv sync --locked` and `git diff --check` all clean. The eight
-  canonical outcomes now also reconstruct from the agent retrieval-ledger path
-  (not `collect_case_evidence`) and still match the unchanged oracle. **Stopped at
-  this bounded checkpoint; not committed (awaiting owner approval).**
-- **Remaining Phase 3 (NOT yet implemented):** the model/orchestration loop and
-  provider adapter (`veylattice/agent.py`), the investigator system prompt
-  (`prompts/investigator.md`), execution/trace collection, token/cost/time limits
-  and explicit failures, and the owner-authorised live smoke test.
+- **Phase 3A (agent tool surface) — COMMITTED (`e918825`).** The five native tool
+  schemas, typed tool argument validation, request-scoped tool dispatch, the
+  current-investigation retrieval ledger, and offline unit tests. Delivered in
+  `veylattice/tools.py` (`ToolSession`, `RetrievalLedger`, strict arg models,
+  `tool_schemas()`) with `tests/test_tools.py` (+47). 164 tests. Independently
+  reviewable; not yet independently reviewed.
+- **Phase 3B (offline agent orchestration) — IMPLEMENTED (not yet reviewed, not
+  committed).** The bounded investigation loop, provider-independent model
+  interface and the investigator prompt. Delivered in `veylattice/agent.py`
+  (`Investigator`, `ModelTransport`, normalised request/response/usage types,
+  `AnthropicTransport` binding, `UsageAccount`, `ToolCallTrace`, `FailureReason`,
+  `InvestigationResult`) and `veylattice/prompts/investigator.md`, with
+  `tests/test_agent.py` (+30). `uv run pytest` = **194 passed**; Ruff lint/format,
+  `uv lock --check`, `uv sync --locked` and `git diff --check` all clean. All eight
+  canonical outcomes reconstruct end-to-end through the agent loop (via the
+  observed retrieval ledger, never `collect_case_evidence`) and still match the
+  unchanged oracle. The receipt is built through the authoritative snapshot
+  (`policies.build_receipt`). **Offline only: no live API call, no approval
+  service, no UI. Stopped at the Phase 3B checkpoint; not committed (awaiting owner
+  approval).**
+- **Remaining Phase 3 (NOT yet implemented):** the owner-authorised **live** smoke
+  test (`AnthropicTransport` is implemented but never exercised offline, so its
+  live/SDK compatibility is unverified) and the live evaluation batch preflight/
+  caps (8 cases, 10 attempts/case) which belong to the Phase 6 evaluation runner.
 - **Phases 4–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -169,10 +179,42 @@ constants (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `SCOPE_DENIED`,
   `submit_recommendation` gate (canonical outcome, valid references/findings, every
   failed/blocked check represented). Mutates no persistent state; builds no receipt.
 
-Interaction: UI → service (Phase 3/4) → repository (scoped reads) and policies
-(pure). The model reaches data only through the five tools via `ToolSession`
-(dispatch now implemented; the model loop that calls it is a later Phase 3
-portion), never through `FixtureRepository` directly.
+**`veylattice/agent.py`** (Phase 3B) — offline-capable agent orchestration; no
+live API call is ever made here. Provider-independent surface: `ModelTransport`
+(Protocol), normalised `ModelRequest`/`ModelResponse`/`ModelUsage`/`ToolUseBlock`/
+`TextBlock`, and `TransportError(transient: bool)`. `AnthropicTransport(client)` is
+the only provider-specific binding (injected `client` built with `max_retries=0`;
+temperature/top_p/top_k omitted, thinking disabled); it is **not exercised offline**
+and is unverified against a live SDK. `Investigator(transport, repository, *, model,
+now, run_id_factory, max_*...)` runs one bounded investigation via
+`.investigate(request_id) -> InvestigationResult`:
+- Builds the trusted system prompt (`load_system_prompt()` from
+  `prompts/investigator.md`) and a first user turn with trusted record identifiers
+  plus the untrusted `request_text` fenced as data.
+- Loops with `tool_choice={"type":"auto"}`, dispatching the model's chosen tools
+  through a `ToolSession` (dynamic, not a fixed sequence); appends the assistant
+  `tool_use` turn verbatim and a matching `tool_result` per call (IDs preserved,
+  `is_error` flagged). Invalid/unknown/budget-exhausted calls return typed errors
+  the model can recover from.
+- Limits (constants): `MAX_MODEL_ATTEMPTS`=10, `MAX_TOOL_INVOCATIONS`=12,
+  `MAX_TOKENS_PER_RESPONSE`=1024, `DEADLINE_SECONDS`=120, `MAX_TRANSIENT_RETRIES`=1,
+  `MAX_ESTIMATED_INPUT_TOKENS`=16000 (preflight, conservative chars/4, disclosed).
+  Termination is always explicit via `FailureReason`; no silent fallback, no
+  free-text final success.
+- On an accepted `submit_recommendation`, verifies against **observed** execution:
+  the retrieval ledger must be complete from actual dispatch, evidence is rebuilt
+  from the observed ledger (never `collect_case_evidence`), re-validated, the
+  deterministic outcome recomputed and required to equal the accepted outcome, then
+  the Decision Receipt is built via `policies.build_receipt(request, evidence,
+  repository, ...)` and required to be `VERIFIED`.
+- Accounting: `UsageAccount` (cumulative, unknown stays unknown), `estimated_cost_usd`
+  (estimate only; pricing dated 2026-11-27), ordered `ToolCallTrace` (no
+  chain-of-thought), attempt/invocation counts, peak estimated input, elapsed time.
+
+Interaction: UI → service (Phase 4) → `Investigator`/`ToolSession` → repository
+(scoped reads) and policies (pure). The model reaches data only through the five
+tools via `ToolSession`, never through `FixtureRepository` directly, and the
+`FixtureRepository` doubles as the authoritative snapshot for receipt building.
 
 ## 5. Important implementation decisions
 - **Trusted structured case inputs vs untrusted text.** `BusinessRequest.request_text`
@@ -238,27 +280,30 @@ into the agent's system prompt or runtime context.**
 - Implemented: domain models, fixtures, scoped repository, deterministic policy
   engines, Decision Receipt model + authoritative, snapshot-bound verification with
   retrieval-ledger validation and request/evidence snapshot binding, config helpers,
-  SQLite schema (with composite FKs) + seeding, oracle loader, and (Phase 3 first
-  portion) the five native tool schemas, typed argument validation, request-scoped
-  dispatch and the current-investigation retrieval ledger. 164 offline tests.
+  SQLite schema (with composite FKs) + seeding, oracle loader, the five native tool
+  schemas + typed validation + request-scoped dispatch + retrieval ledger (3A), and
+  the offline agent orchestration loop + provider-independent model interface +
+  investigator prompt (3B). 194 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
-  NOT prove a genuine agent run, mandatory tool activity, or evidence provenance.
-  **Phase 3 must additionally verify the current-investigation retrieval ledger,
-  mandatory tool activity, evidence references and the final recommendation against
-  observed execution.**
+  NOT by itself prove a genuine agent run. The Phase 3B loop now additionally verifies
+  the current-investigation retrieval ledger (from actual dispatch), rebuilds evidence
+  from the observed ledger, recomputes and matches the final recommendation against
+  observed execution, and builds the receipt only through the authoritative snapshot.
+- **`AnthropicTransport` is never exercised offline.** Its live/SDK/model
+  compatibility (message/usage shapes, `thinking` disable, timeout) is unverified
+  until the owner authorises a live smoke test. The loop carries no silent
+  live→offline fallback: provider/timeout/budget/malformed failures are explicit.
 - **Independent review of Phase 2 is COMPLETE (PASS).** Codex independently reviewed
   `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
   regressions), and Phase 2 is formally accepted. The next independent review is
-  planned for Phase 6 (see §10).
-- Deferred: remaining Phase 3 — the model/orchestration loop and provider adapter
-  (`agent.py`), the investigator system prompt, trace collection, token/cost/time
-  limits and explicit failures, verification of mandatory tool activity and the
-  final recommendation against *observed execution*, and the owner-authorised live
-  smoke test; approval service, state machine, atomic decision/action recording,
-  restart recovery (Phase 4); UI (Phase 5); live evaluation (Phase 6); release
-  assets (Phase 7). (The five tool schemas, typed validation, scoped dispatch and
-  the retrieval ledger are now implemented; see §4.)
+  planned for Phase 6 (see §10). Phase 3A and 3B have not yet been independently
+  reviewed.
+- Deferred: the owner-authorised **live** smoke test and the live evaluation batch
+  caps (8 cases, 10 attempts/case — these belong to the Phase 6 evaluation runner,
+  not the per-case loop); approval service, state machine, atomic decision/action
+  recording, restart recovery (Phase 4); UI (Phase 5); live evaluation (Phase 6);
+  release assets (Phase 7).
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;
   revisit before any packaged distribution in Phase 7).
