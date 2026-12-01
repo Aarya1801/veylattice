@@ -1,5 +1,15 @@
 # Changelog
 ## Unreleased
+### Phase 3 — Independent offline review ACCEPTED (PASS)
+The independent reviewer re-verified the corrections at `e540080` and returned
+**PASS FOR LIVE VERIFICATION**: all eight findings independently resolved (four P1,
+three P2, one P3), **252 tests passed** (5.28s), all eight canonical scenarios passed,
+all quality gates passed, and no material regressions. The **offline engineering
+review of Phase 3 is accepted.** No source changes in this entry (documentation only;
+`docs/reviews/PHASE_3.md`, `docs/HANDOVER.md`, this changelog). **Phase 3 final
+acceptance remains pending live verification** — an owner-authorised paid
+synthetic-case smoke test; no live/paid API call has been made.
+
 ### Phase 3 — Residual review corrections (Codex re-review of 050469f)
 A targeted independent re-review of `050469f` confirmed **six of eight findings
 resolved** (all four P1, plus P2-2 and P3-1), 236 tests passing and all eight

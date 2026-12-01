@@ -181,11 +181,23 @@ applied (owner-authorised, Phase 3 only); they **await independent verification*
   the agent loop (each explicitly confirmed). No live/paid API call was made; no
   credentials were read.
 
+## Final independent verification (commit `e540080`)
+The independent reviewer re-verified the corrections at `e540080` and returned
+**PASS FOR LIVE VERIFICATION**:
+- **All eight findings independently resolved** (four P1, three P2, one P3).
+- **252 tests passed** (in 5.28s); all eight canonical scenarios passed.
+- All quality gates passed; no material regressions identified.
+
+The **offline engineering review of Phase 3 is accepted.** No live provider claim is
+made from this review: **Phase 3 final acceptance remains pending live verification**,
+which requires explicit owner authorisation for one paid synthetic-case smoke
+investigation (see `docs/HANDOVER.md`). No live/paid API call has been made and no
+credentials were read during the review.
+
 ## Status
-- **Six of eight findings independently resolved** at the `050469f` re-review (all
-  four P1 findings, plus P2-2 and P3-1).
-- **Two residual corrections applied, awaiting independent verification:** P2-1
-  (exact-equality finding evidence) and P2-3 (validate usage before accumulation,
-  reject boolean/string/negative counts).
-Corrections complete and gated locally. No live provider claim is made; a live smoke
-test still requires explicit owner authorisation (see `docs/HANDOVER.md`).
+- **Independent offline review: PASS (accepted)** at `e540080`; all eight findings
+  resolved. **Phase 3 final acceptance pending live verification.**
+- Resolution history: six of eight findings were resolved at the `050469f` re-review
+  (all four P1, plus P2-2 and P3-1); the two residual corrections (P2-1 exact-equality
+  finding evidence; P2-3 validate usage before accumulation, rejecting
+  boolean/string/negative counts) were applied in `e540080` and are now verified.

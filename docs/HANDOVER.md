@@ -76,14 +76,16 @@ Non-negotiables:
   classification (408/409/429/5xx + `RetryableError`); P2-3 malformed-response
   validation at adapter + orchestration boundaries; P3-1 non-tautological provenance
   test.
-  - **Re-review of the corrections commit `050469f` (targeted):** **six of eight
-    findings independently resolved** (all four P1, plus P2-2 and P3-1), 236 tests and
-    all eight scenarios passed, no unrelated regressions. **Two residual corrections**
-    applied (owner-authorised; the six resolved findings untouched), **awaiting
-    independent verification:** P2-1 now requires the finding evidence set to **equal**
-    (not merely subset) the cited check's canonical set; P2-3 now validates usage
-    **before** accumulation and rejects negative/string/**boolean** counts. `uv run
-    pytest` = **252 passed** (+16). See `docs/reviews/PHASE_3.md`.
+  - **Re-review of the corrections commit `050469f` (targeted):** six of eight findings
+    independently resolved; two residual corrections (P2-1 exact-equality finding
+    evidence; P2-3 validate usage before accumulation, rejecting negative/string/boolean
+    counts) applied in `e540080`.
+  - **Final independent offline review at `e540080`: PASS FOR LIVE VERIFICATION
+    (ACCEPTED).** All eight findings independently resolved; **252 tests passed**; all
+    eight canonical scenarios passed; all quality gates passed; no material regressions.
+    **The offline engineering review of Phase 3 is accepted.** `uv run pytest` = **252
+    passed**. See `docs/reviews/PHASE_3.md`. **Phase 3 final acceptance remains pending
+    live verification** (owner-authorised paid smoke test; no live call made yet).
 - **Phase 3C (API integration readiness) — IMPLEMENTED (review corrections applied,
   not committed).** Offline readiness only; **no live/paid call has been made.** SDK/
   model compatibility is now verified offline against `anthropic` 2.14.0 and
@@ -375,14 +377,15 @@ into the agent's system prompt or runtime context.**
   `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
   regressions), and Phase 2 is formally accepted.
-- **Independent review of Phase 3 returned FAIL — CORRECTIONS APPLIED.** Codex
-  reviewed `019057a..4c6537a` (four P1, three P2, one P3); all eight were corrected. A
-  targeted re-review of the corrections commit `050469f` independently resolved **six
-  of eight** findings (all four P1, plus P2-2 and P3-1) and required **two residual
-  corrections** (P2-1 exact-equality finding evidence; P2-3 validate-usage-before-
-  accumulation rejecting boolean/string/negative counts), now applied and **awaiting
-  independent verification**. 252 tests pass. See `docs/reviews/PHASE_3.md`. A further
-  independent review is also planned for Phase 6 (see §10).
+- **Independent offline review of Phase 3: PASS (ACCEPTED) at `e540080`.** Codex
+  reviewed `019057a..4c6537a` (FAIL; four P1, three P2, one P3); all eight were
+  corrected across `050469f` and `e540080`. The final independent re-verification at
+  `e540080` returned **PASS FOR LIVE VERIFICATION**: all eight findings independently
+  resolved, **252 tests passed**, all eight canonical scenarios passed, all gates
+  passed, no material regressions. The offline engineering review is accepted;
+  **Phase 3 final acceptance remains pending live verification** (owner-authorised paid
+  smoke test). See `docs/reviews/PHASE_3.md`. A further independent review is also
+  planned for Phase 6 (see §10).
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these
