@@ -38,7 +38,9 @@ def repo() -> FixtureRepository:
 
 
 def _fully_investigate(session: ToolSession) -> None:
-    """Retrieve every required record for the session's workflow via dispatch."""
+    """Retrieve the policy and every required record for the session's workflow via
+    dispatch (policy retrieval is mandatory before a recommendation is valid)."""
+    session.dispatch("get_policy", {})
     request = session.request
     if request.workflow is Workflow.FINANCE:
         fi = request.finance_inputs
@@ -494,3 +496,118 @@ def test_injection_case_still_escalates(repo: FixtureRepository) -> None:
     )
     assert forced.is_error
     assert forced.content["error"] == tools.OUTCOME_MISMATCH
+
+
+# --------------------------------------------------------------------------- #
+# Phase 3 review P1-1: mandatory policy + current-validation activity
+# --------------------------------------------------------------------------- #
+
+
+def _retrieve_records_only(session: ToolSession) -> None:
+    """Retrieve every required record WITHOUT get_policy or validate_request."""
+    request = session.request
+    if request.workflow is Workflow.FINANCE:
+        fi = request.finance_inputs
+        session.dispatch("get_entity", {"record_type": "supplier", "record_id": fi.supplier_ref})
+        if fi.po_ref is not None:
+            session.dispatch(
+                "get_entity", {"record_type": "purchase_order", "record_id": fi.po_ref}
+            )
+        session.dispatch("get_related_records", {"record_type": "invoice_history"})
+    else:
+        it = request.it_inputs
+        session.dispatch("get_entity", {"record_type": "employee", "record_id": it.employee_ref})
+        session.dispatch("get_entity", {"record_type": "software", "record_id": it.software_ref})
+        session.dispatch("get_related_records", {"record_type": "manager_approval"})
+        session.dispatch("get_related_records", {"record_type": "licence"})
+
+
+def test_submit_without_policy_retrieval_denied(repo: FixtureRepository) -> None:
+    # Reproduces the review's "guessed outcome" path: records retrieved and
+    # validate called, but get_policy skipped.
+    session = ToolSession(repo, "FIN-003")
+    _retrieve_records_only(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    result = session.dispatch("submit_recommendation", _submit_args(session, validate_content))
+    assert result.is_error
+    assert result.content["error"] == tools.POLICY_NOT_RETRIEVED
+
+
+def test_submit_without_validation_denied(repo: FixtureRepository) -> None:
+    session = ToolSession(repo, "FIN-003")
+    session.dispatch("get_policy", {})
+    _retrieve_records_only(session)
+    # The canonical outcome is correct, but validate_request was never called.
+    expected = EXPECTED["FIN-003"].expected_outcome.value
+    args = {
+        "request_id": "FIN-003",
+        "outcome": expected,
+        "severity": "normal",
+        "summary": "guessed without validation",
+        "findings": [],
+        "policy_references": [],
+        "proposed_action": expected,
+        "communication_draft": "draft",
+    }
+    result = session.dispatch("submit_recommendation", args)
+    assert result.is_error
+    assert result.content["error"] == tools.VALIDATION_NOT_CURRENT
+
+
+def test_submit_with_stale_validation_denied(repo: FixtureRepository) -> None:
+    # Validate, then perform further retrieval activity: validation goes stale.
+    session = ToolSession(repo, "FIN-003")
+    _fully_investigate(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    # A later retrieval bumps the ledger revision and invalidates the validation.
+    session.dispatch("get_entity", {"record_type": "supplier", "record_id": "SUP-031"})
+    result = session.dispatch("submit_recommendation", _submit_args(session, validate_content))
+    assert result.is_error
+    assert result.content["error"] == tools.VALIDATION_NOT_CURRENT
+    # Re-validating against the current state restores acceptance.
+    session.dispatch("validate_request", {})
+    ok = session.dispatch("submit_recommendation", _submit_args(session, validate_content))
+    assert ok.ok, ok.content
+
+
+# --------------------------------------------------------------------------- #
+# Phase 3 review P2-1: findings may only cite their own check's evidence
+# --------------------------------------------------------------------------- #
+
+
+def test_finding_citing_unrelated_case_evidence_denied(repo: FixtureRepository) -> None:
+    # FIN-001's FIN_AMOUNT_MATCH fails; citing the (globally valid) supplier id,
+    # which does not support the amount comparison, must be rejected.
+    session = ToolSession(repo, "FIN-001")
+    _fully_investigate(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    findings = _findings_for_all_failures(validate_content)
+    for finding in findings:
+        if finding["check_id"] == "FIN_AMOUNT_MATCH":
+            finding["evidence_refs"] = ["SUP-014"]  # valid globally, wrong for this check
+    result = session.dispatch(
+        "submit_recommendation", _submit_args(session, validate_content, findings=findings)
+    )
+    assert result.is_error
+    assert result.content["error"] == tools.INVALID_FINDING
+
+
+def test_finding_for_empty_evidence_check_rejects_any_citation(repo: FixtureRepository) -> None:
+    # FIN-004 has no PO: FIN_PO_SUPPLIER_MATCH is BLOCKED with an empty canonical
+    # evidence set, so a finding that cites any evidence for it is rejected.
+    session = ToolSession(repo, "FIN-004")
+    _fully_investigate(session)
+    validate_content = session.dispatch("validate_request", {}).content
+    blocked = next(
+        c for c in validate_content["checks"] if c["check_id"] == "FIN_PO_SUPPLIER_MATCH"
+    )
+    assert blocked["status"] == "blocked" and blocked["evidence_refs"] == []
+    findings = _findings_for_all_failures(validate_content)
+    for finding in findings:
+        if finding["check_id"] == "FIN_PO_SUPPLIER_MATCH":
+            finding["evidence_refs"] = ["SUP-045"]
+    result = session.dispatch(
+        "submit_recommendation", _submit_args(session, validate_content, findings=findings)
+    )
+    assert result.is_error
+    assert result.content["error"] == tools.INVALID_FINDING

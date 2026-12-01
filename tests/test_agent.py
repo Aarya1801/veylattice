@@ -152,6 +152,36 @@ def _signatures(messages) -> set:
     return sigs
 
 
+def _reconstruct_expected_statuses(messages) -> dict:
+    """Independently reconstruct {record_type -> evidence status} from the actual
+    tool_result payloads the model received (used to check receipt provenance)."""
+    id_info: dict[str, tuple[str, dict]] = {}
+    for m in messages:
+        if m["role"] == "assistant":
+            for b in m["content"]:
+                if b.get("type") == "tool_use":
+                    id_info[b["id"]] = (b["name"], b.get("input", {}))
+    statuses: dict[str, str] = {}
+    for m in messages:
+        if m["role"] != "user":
+            continue
+        for b in m["content"]:
+            if not (isinstance(b, dict) and b.get("type") == "tool_result"):
+                continue
+            if b.get("is_error"):
+                continue
+            info = id_info.get(b["tool_use_id"])
+            if info is None:
+                continue
+            name, inp = info
+            data = json.loads(b["content"])
+            if name == "get_entity":
+                statuses[inp["record_type"]] = "retrieved" if data.get("found") else "absent"
+            elif name == "get_related_records":
+                statuses[inp["record_type"]] = "retrieved" if data.get("count", 0) else "absent"
+    return statuses
+
+
 def _latest_validate(messages) -> dict | None:
     id_to_name: dict[str, str] = {}
     for m in messages:
@@ -184,12 +214,24 @@ class Reactive:
       that proposes an unsupported/injected outcome.
     """
 
-    def __init__(self, request_obj, *, prefix=(), submit_mutator=None) -> None:
+    def __init__(
+        self,
+        request_obj,
+        *,
+        prefix=(),
+        submit_mutator=None,
+        skip_policy=False,
+        skip_validate=False,
+        forced_submit=None,
+    ) -> None:
         self._req = request_obj
         self._prefix = list(prefix)
         self._i = 0
         self._submit_mutator = submit_mutator
         self._submits = 0
+        self._skip_policy = skip_policy
+        self._skip_validate = skip_validate
+        self._forced_submit = forced_submit
 
     def __call__(self, model_request) -> ModelResponse:
         if self._i < len(self._prefix):
@@ -200,7 +242,7 @@ class Reactive:
         sigs = _signatures(model_request.messages)
         req = self._req
 
-        if ("get_policy",) not in sigs:
+        if not self._skip_policy and ("get_policy",) not in sigs:
             return _tool_use("get_policy", {})
 
         if req.workflow is Workflow.FINANCE:
@@ -231,10 +273,13 @@ class Reactive:
                 return _tool_use("get_related_records", {"record_type": "licence"})
 
         payload = _latest_validate(model_request.messages)
-        if payload is None:
+        if not self._skip_validate and payload is None:
             return _tool_use("validate_request", {})
 
-        args = self._derive_submit(payload)
+        if self._forced_submit is not None:
+            args = dict(self._forced_submit)
+        else:
+            args = self._derive_submit(payload)
         mutated = None
         if self._submit_mutator is not None:
             mutated = self._submit_mutator(dict(args), self._submits)
@@ -281,8 +326,12 @@ def test_successful_investigation_matches_oracle(repo: FixtureRepository, reques
     assert result.receipt.allowed_outcome == EXPECTED[request_id].expected_outcome
     assert result.receipt.proposed_action == EXPECTED[request_id].expected_outcome
     assert result.receipt.run_id == "RUN-TEST"
-    # The receipt's evidence is the actually observed retrieval ledger.
-    assert result.receipt.evidence == result.receipt.evidence
+    # P3-1: the receipt's evidence provenance is the ACTUALLY observed retrieval,
+    # reconstructed independently from the tool_result payloads the model received
+    # (not a self-comparison).
+    expected_statuses = _reconstruct_expected_statuses(transport.requests[-1].messages)
+    observed_statuses = {e.record_type: e.status.value for e in result.receipt.evidence}
+    assert observed_statuses == expected_statuses
     assert len(result.receipt.evidence) >= 3
 
 
@@ -780,12 +829,18 @@ def test_build_live_transport_disables_sdk_retries() -> None:
 @pytest.mark.parametrize(
     ("exc_name", "expected_transient"),
     [
-        ("RateLimitError", True),
-        ("InternalServerError", True),
-        ("APITimeoutError", True),
+        ("RateLimitError", True),  # 429
+        ("InternalServerError", True),  # 5xx
+        ("OverloadedError", True),  # 529 (subclasses InternalServerError)
+        ("ServiceUnavailableError", True),  # 503
+        ("APITimeoutError", True),  # connection/timeout
         ("APIConnectionError", True),
-        ("AuthenticationError", False),
-        ("BadRequestError", False),
+        ("RequestTimeoutError", True),  # 408 — review P2-2
+        ("ConflictError", True),  # 409 — review P2-2
+        ("RetryableError", True),  # explicit retryable base — review P2-2
+        ("AuthenticationError", False),  # 401
+        ("BadRequestError", False),  # 400
+        ("NotFoundError", False),  # 404
     ],
 )
 def test_provider_error_classification(exc_name: str, expected_transient: bool) -> None:
@@ -865,3 +920,212 @@ def test_run_live_smoke_offline_with_injected_transport(repo: FixtureRepository)
     assert "get_policy" in report and "submit_recommendation" in report
     assert "estimated_cost_usd=" in report
     assert "token usage" in report
+
+
+# =========================================================================== #
+# Phase 3 independent-review regressions (findings P1-1..P1-4, P2-2, P2-3)
+# =========================================================================== #
+
+
+def _multi(calls) -> ModelResponse:
+    """A single response emitting several native tool calls (unique IDs)."""
+    blocks = tuple(
+        ToolUseBlock(id=f"m{i}_{name}", name=name, input=inp) for i, (name, inp) in enumerate(calls)
+    )
+    return ModelResponse(stop_reason="tool_use", content=blocks, usage=ModelUsage(100, 20))
+
+
+# A complete FIN-003 investigation (all checks pass → no findings required).
+_FIN003_CALLS = [
+    ("get_policy", {}),
+    ("get_entity", {"record_type": "supplier", "record_id": "SUP-031"}),
+    ("get_entity", {"record_type": "purchase_order", "record_id": "PO-2102"}),
+    ("get_related_records", {"record_type": "invoice_history"}),
+    ("validate_request", {}),
+]
+_FIN003_SUBMIT = {
+    "request_id": "FIN-003",
+    "outcome": "mark_ready_for_processing",
+    "severity": "normal",
+    "summary": "all checks pass",
+    "findings": [],
+    "policy_references": [],
+    "proposed_action": "mark_ready_for_processing",
+    "communication_draft": "draft",
+}
+
+
+# -- P1-1: mandatory policy / validation at the orchestration boundary -------- #
+
+
+def test_investigation_without_policy_retrieval_fails(repo: FixtureRepository) -> None:
+    request = repo.get_request("FIN-003")
+    transport = CallableTransport(Reactive(request, skip_policy=True))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.receipt is None
+    rejected = [t for t in result.trace if t.tool == "submit_recommendation" and not t.ok]
+    assert rejected and rejected[0].error_code == "policy_not_retrieved"
+
+
+def test_investigation_without_validation_fails(repo: FixtureRepository) -> None:
+    request = repo.get_request("FIN-003")
+    transport = CallableTransport(
+        Reactive(request, skip_validate=True, forced_submit=_FIN003_SUBMIT)
+    )
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.receipt is None
+    rejected = [t for t in result.trace if t.tool == "submit_recommendation" and not t.ok]
+    assert rejected and rejected[0].error_code == "validation_not_current"
+
+
+# -- P1-2: the single transient retry is investigation-wide ------------------ #
+
+
+def test_transient_retry_is_not_renewed_each_turn(repo: FixtureRepository) -> None:
+    # Transient failures on two SEPARATE turns (calls 1 and 3): the first is
+    # retried, the second must terminate explicitly.
+    request = repo.get_request("FIN-003")
+    transport = FlakyTransport(
+        Reactive(request),
+        {
+            1: TransportError("overloaded", transient=True),
+            3: TransportError("overloaded", transient=True),
+        },
+    )
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.PROVIDER_ERROR
+
+
+# -- P1-3: the overall deadline is enforced after a provider call returns ----- #
+
+
+def test_late_provider_return_does_not_succeed(repo: FixtureRepository) -> None:
+    clock = Clock()
+    request = repo.get_request("FIN-003")
+    reactive = Reactive(request)
+
+    def responder(req):
+        resp = reactive(req)
+        blocks = resp.tool_use_blocks()
+        if blocks and blocks[0].name == "submit_recommendation":
+            clock.advance(200.0)  # deadline blows exactly as the recommendation returns
+        return resp
+
+    transport = CallableTransport(responder)
+    result = _investigator(repo, transport, now=clock, deadline_seconds=120.0).investigate(
+        "FIN-003"
+    )
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.DEADLINE_EXCEEDED
+    assert result.receipt is None
+
+
+# -- P1-4: tool budget precedence and terminal submission -------------------- #
+
+
+def test_accepted_submission_with_budget_overflow_fails(repo: FixtureRepository) -> None:
+    # Turn 1 uses 11 invocations (a complete investigation + padding); turn 2
+    # emits submit + one extra call, exceeding the 12-invocation budget.
+    padding = [("get_policy", {})] * (agent.MAX_TOOL_INVOCATIONS - 1 - len(_FIN003_CALLS))
+    turn1 = _multi(_FIN003_CALLS + padding)  # 11 blocks
+    turn2 = _multi([("submit_recommendation", _FIN003_SUBMIT), ("get_policy", {})])
+    transport = CallableTransport(_sequence([turn1, turn2]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.TOOL_INVOCATIONS_EXHAUSTED
+    assert result.tool_invocations == agent.MAX_TOOL_INVOCATIONS
+    assert result.receipt is None
+
+
+def test_conflicting_submission_after_accept_is_not_dispatched(repo: FixtureRepository) -> None:
+    turn1 = _multi(_FIN003_CALLS)  # 5 blocks: complete investigation
+    turn2 = _multi(
+        [("submit_recommendation", _FIN003_SUBMIT), ("submit_recommendation", _FIN003_SUBMIT)]
+    )
+    transport = CallableTransport(_sequence([turn1, turn2]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert result.succeeded  # the first (accepted) submission stands
+    submits = [t for t in result.trace if t.tool == "submit_recommendation"]
+    assert len(submits) == 1  # the conflicting second submission was never dispatched
+
+
+def test_ordinary_call_after_accept_is_not_dispatched(repo: FixtureRepository) -> None:
+    turn1 = _multi(_FIN003_CALLS)
+    turn2 = _multi(
+        [
+            ("submit_recommendation", _FIN003_SUBMIT),
+            ("get_entity", {"record_type": "supplier", "record_id": "SUP-031"}),
+        ]
+    )
+    transport = CallableTransport(_sequence([turn1, turn2]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert result.succeeded
+    # Only the turn-1 supplier retrieval was dispatched; the post-accept one was not.
+    supplier_calls = [t for t in result.trace if t.tool == "get_entity"]
+    assert len(supplier_calls) == 2  # supplier + purchase_order from turn 1 only
+
+
+# -- P2-3: malformed native tool-use responses ------------------------------- #
+
+
+def test_duplicate_tool_use_ids_rejected_at_orchestration(repo: FixtureRepository) -> None:
+    dup = ModelResponse(
+        stop_reason="tool_use",
+        content=(
+            ToolUseBlock(id="dup", name="get_policy", input={}),
+            ToolUseBlock(id="dup", name="get_policy", input={}),
+        ),
+        usage=ModelUsage(100, 20),
+    )
+    transport = CallableTransport(_sequence([dup]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.MALFORMED_RESPONSE
+    assert result.receipt is None
+
+
+def test_negative_usage_rejected_at_orchestration(repo: FixtureRepository) -> None:
+    bad = ModelResponse(
+        stop_reason="tool_use",
+        content=(ToolUseBlock(id="t1", name="get_policy", input={}),),
+        usage=ModelUsage(input_tokens=-5, output_tokens=1),
+    )
+    transport = CallableTransport(_sequence([bad]))
+    result = _investigator(repo, transport).investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.MALFORMED_RESPONSE
+
+
+def test_duplicate_tool_use_ids_rejected_at_sdk_adapter() -> None:
+    content = [_Blk(type="tool_use", id="dup", name="get_policy", input={}) for _ in range(6)]
+    msg = _FakeMessage(content=content)
+    transport = agent.AnthropicTransport(_FakeClient(response=msg))
+    with pytest.raises(agent.MalformedResponseError):
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+
+
+def test_unsupported_block_rejected_at_sdk_adapter() -> None:
+    msg = _FakeMessage(content=[_Blk(type="image", id="x")])
+    transport = agent.AnthropicTransport(_FakeClient(response=msg))
+    with pytest.raises(agent.MalformedResponseError):
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+
+
+def test_non_mapping_tool_input_rejected_at_sdk_adapter() -> None:
+    msg = _FakeMessage(content=[_Blk(type="tool_use", id="t1", name="get_policy", input="oops")])
+    transport = agent.AnthropicTransport(_FakeClient(response=msg))
+    with pytest.raises(agent.MalformedResponseError):
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+
+
+def test_malformed_response_through_adapter_fails_run(repo: FixtureRepository) -> None:
+    # The whole run fails explicitly (MALFORMED_RESPONSE), not as a provider error.
+    content = [_Blk(type="tool_use", id="dup", name="get_policy", input={}) for _ in range(3)]
+    transport = agent.AnthropicTransport(_FakeClient(response=_FakeMessage(content=content)))
+    result = Investigator(transport, repo, run_id_factory=lambda: "RUN").investigate("FIN-003")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.MALFORMED_RESPONSE
+    assert result.receipt is None

@@ -63,8 +63,23 @@ Non-negotiables:
   (`policies.build_receipt`). **Offline only: no live API call, no approval
   service, no UI. Stopped at the Phase 3B checkpoint; not committed (awaiting owner
   approval).**
-- **Phase 3C (API integration readiness) — IMPLEMENTED (not yet reviewed, not
-  committed).** Offline readiness only; **no live/paid call has been made.** SDK/
+- **Phase 3 independent review — CORRECTIONS APPLIED (re-verification pending, not
+  committed).** Codex independently reviewed `019057a..4c6537a` and returned
+  **FAIL — CORRECTIONS REQUIRED** (four P1, three P2, one P3; 212 tests and all eight
+  scenarios passed). All eight findings were corrected under owner authorisation
+  within Phase 3 (no frozen-doc/fixture/oracle/dependency/architecture changes): P1-1
+  mandatory `get_policy` + current `validate_request` before a recommendation (new
+  `RetrievalLedger.revision`, `ToolSession.policy_retrieved`/`validation_is_current`,
+  `policy_not_retrieved`/`validation_not_current` errors); P1-2 investigation-wide
+  transient retry; P1-3 deadline rechecks after each provider return, between
+  dispatches and around receipt build; P1-4 tool-budget precedence over acceptance +
+  reject-all-after-accept; P2-1 per-check finding evidence; P2-2 installed-SDK error
+  classification (408/409/429/5xx + `RetryableError`); P2-3 malformed-response
+  validation at adapter + orchestration boundaries; P3-1 non-tautological provenance
+  test. `uv run pytest` = **236 passed** (+24). See `docs/reviews/PHASE_3.md`.
+  **Independent re-verification remains pending.**
+- **Phase 3C (API integration readiness) — IMPLEMENTED (review corrections applied,
+  not committed).** Offline readiness only; **no live/paid call has been made.** SDK/
   model compatibility is now verified offline against `anthropic` 2.14.0 and
   `claude-haiku-5-5` (create kwargs accepted, model id known, `thinking` disabled is
   the valid config). Added `agent.build_live_transport` (client built with
@@ -186,12 +201,18 @@ constants (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `SCOPE_DENIED`,
   from actual dispatch only — **never** from `collect_case_evidence`.
 - `ToolResult(tool, ok, content)` — JSON-serialisable dispatch result; `.is_error`.
 - `ToolSession(repository, request_id)` — request-scoped dispatch. `.request`,
-  `.ledger`, `.tool_schemas()` (workflow-scoped Messages-API defs), and
-  `dispatch(tool_name, arguments) -> ToolResult`. Enforces the allowlist, strict
-  arg validation, repository scope (out-of-scope/cross-workflow → `scope_denied`),
-  the `incomplete_investigation` gate on `validate_request`, and the deterministic
-  `submit_recommendation` gate (canonical outcome, valid references/findings, every
-  failed/blocked check represented). Mutates no persistent state; builds no receipt.
+  `.ledger`, `.policy_retrieved`, `.validation_is_current`, `.tool_schemas()`
+  (workflow-scoped Messages-API defs), and `dispatch(tool_name, arguments) ->
+  ToolResult`. Enforces the allowlist, strict arg validation, repository scope
+  (out-of-scope/cross-workflow → `scope_denied`), the `incomplete_investigation`
+  gate on `validate_request`, and the deterministic `submit_recommendation` gate.
+  That gate now also requires **mandatory tool activity** (Phase 3 review P1-1): a
+  prior successful `get_policy` (`policy_not_retrieved`) and a `validate_request`
+  that is current against the retrieval ledger (`validation_not_current`; a
+  successful `validate_request` is bound to `RetrievalLedger.revision`, which bumps
+  on every retrieval, so later retrieval makes it stale). Findings may cite only
+  their own check's canonical evidence (P2-1). Mutates no persistent state; builds
+  no receipt.
 
 **`veylattice/agent.py`** (Phase 3B) — offline-capable agent orchestration; no
 live API call is ever made here. Provider-independent surface: `ModelTransport`
@@ -214,13 +235,23 @@ now, run_id_factory, max_*...)` runs one bounded investigation via
   `MAX_TOKENS_PER_RESPONSE`=1024, `DEADLINE_SECONDS`=120, `MAX_TRANSIENT_RETRIES`=1,
   `MAX_ESTIMATED_INPUT_TOKENS`=16000 (preflight, conservative chars/4, disclosed).
   Termination is always explicit via `FailureReason`; no silent fallback, no
-  free-text final success.
+  free-text final success. Phase 3 review corrections: the single transient retry is
+  counted investigation-wide on `_RunState` (P1-2); the deadline is rechecked after
+  each provider return, between dispatches and around receipt build (P1-3); the tool
+  budget takes precedence over an in-response acceptance and every block after an
+  acceptance is rejected without dispatch (P1-4); provider-error classification uses
+  the installed SDK taxonomy incl. 408/409/429/5xx and `RetryableError` (P2-2); and a
+  shared `_validate_response` rejects malformed responses (duplicate/empty/oversized
+  tool-use ids, oversized names, non-mapping inputs, unsupported blocks, negative
+  usage) at both the adapter and orchestration boundaries → `MALFORMED_RESPONSE` (P2-3).
 - On an accepted `submit_recommendation`, verifies against **observed** execution:
-  the retrieval ledger must be complete from actual dispatch, evidence is rebuilt
-  from the observed ledger (never `collect_case_evidence`), re-validated, the
-  deterministic outcome recomputed and required to equal the accepted outcome, then
-  the Decision Receipt is built via `policies.build_receipt(request, evidence,
-  repository, ...)` and required to be `VERIFIED`.
+  the retrieval ledger must be complete from actual dispatch and (P1-1) the policy
+  must have been retrieved and validation be current; evidence is rebuilt from the
+  observed ledger (never `collect_case_evidence`), re-validated, the deterministic
+  outcome recomputed and required to equal the accepted outcome, then the Decision
+  Receipt is built via `policies.build_receipt(request, evidence, repository, ...)`
+  and required to be `VERIFIED`. The deadline is also re-enforced before returning
+  success (P1-3).
 - Accounting: `UsageAccount` (cumulative, unknown stays unknown), `estimated_cost_usd`
   (estimate only; pricing dated 2026-11-27), ordered `ToolCallTrace` (no
   chain-of-thought), attempt/invocation counts, peak estimated input, elapsed time.
@@ -315,7 +346,8 @@ into the agent's system prompt or runtime context.**
   investigator prompt (3B), and the API-integration readiness — SDK/model
   compatibility verified offline, live-transport factory with SDK retries disabled,
   application-local `.env` reading, and the owner-triggered one-case live smoke-test
-  command (3C). 212 offline tests.
+  command (3C), with the eight independent-review corrections applied. 236 offline
+  tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT by itself prove a genuine agent run. The Phase 3B loop now additionally verifies
   the current-investigation retrieval ledger (from actual dispatch), rebuilds evidence
@@ -331,9 +363,12 @@ into the agent's system prompt or runtime context.**
 - **Independent review of Phase 2 is COMPLETE (PASS).** Codex independently reviewed
   `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
-  regressions), and Phase 2 is formally accepted. The next independent review is
-  planned for Phase 6 (see §10). Phase 3A, 3B and 3C have not yet been independently
-  reviewed.
+  regressions), and Phase 2 is formally accepted.
+- **Independent review of Phase 3 returned FAIL — CORRECTIONS APPLIED, re-verification
+  pending.** Codex reviewed `019057a..4c6537a` and raised four P1, three P2 and one P3
+  finding; all eight are corrected (see `docs/reviews/PHASE_3.md`), 236 tests pass, but
+  the corrections have not yet been independently re-verified. A further independent
+  review is also planned for Phase 6 (see §10).
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these

@@ -1,5 +1,54 @@
 # Changelog
 ## Unreleased
+### Phase 3 — Independent review corrections (Codex)
+Corrections for eight findings (four P1, three P2, one P3) from the independent
+Codex review of `019057a..4c6537a` (see `docs/reviews/PHASE_3.md`). Codex confirmed
+212 passing tests, all eight canonical scenarios and offline SDK request
+serialisation, but found reproducible defects allowing verified success without
+mandatory policy activity and allowing several execution limits to be exceeded. No
+dependencies/workflows/features added; frozen planning docs, fixtures and the oracle
+unchanged; no live/paid call; no credentials read.
+- **P1-1 — mandatory policy + validation activity (`tools.py`, `agent.py`):**
+  `ToolSession` tracks a successful `get_policy` and binds a successful
+  `validate_request` to the current retrieval-ledger revision (new
+  `RetrievalLedger.revision`). `submit_recommendation` rejects a submission with
+  `policy_not_retrieved` or `validation_not_current` until the policy is retrieved
+  and validation is current (invalidated by later retrieval); the agent finaliser
+  re-checks both before building the receipt.
+- **P1-2 — investigation-wide transient retry (`agent.py`):** the single transient
+  retry is counted on `_RunState` and consumed across the whole investigation, not
+  renewed per model turn.
+- **P1-3 — deadline enforcement (`agent.py`):** the overall deadline is rechecked
+  after each provider return, between tool dispatches, and before/after receipt
+  construction; an expired investigation returns `deadline_exceeded` with no receipt.
+- **P1-4 — tool budget + terminal submission (`agent.py`):** a response overflowing
+  the remaining tool budget fails (`tool_invocations_exhausted`, no receipt) with
+  precedence over an in-response acceptance; after an accepted submission every
+  subsequent block is rejected without dispatch.
+- **P2-1 — finding-specific evidence (`tools.py`):** each finding's evidence
+  references are validated against its cited check's canonical evidence set (with an
+  explicit empty-set rule), not a global set.
+- **P2-2 — SDK error classification (`agent.py`):** `_classify_sdk_error` uses the
+  installed SDK taxonomy (`APIConnectionError`/`RetryableError`/`InternalServerError`
+  isinstance, plus HTTP 408/409/429/5xx) so timeouts, conflicts and retryable errors
+  are transient; the single investigation-wide retry is preserved.
+- **P2-3 — malformed responses (`agent.py`):** a shared `_validate_response` rejects
+  non-negative/non-integer usage and missing/empty/oversized/duplicate tool-use ids,
+  oversized names, non-mapping inputs and unsupported block types, at both the SDK
+  adapter and orchestration boundaries, failing with `malformed_response` before
+  dispatch.
+- **P3-1 — provenance test (`tests/test_agent.py`):** the tautological
+  self-comparison is replaced by an independent reconstruction of the expected
+  retrieval statuses from the actual tool_result payloads.
+- **Tests:** +24 across `tests/test_tools.py` and `tests/test_agent.py` (each finding
+  reproduced and its corrected behaviour confirmed); `tests/test_tools.py`'s
+  `_fully_investigate` helper now retrieves the policy (mandatory before a
+  recommendation).
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest` = **236 passed** (212 prior +
+  24); `git diff --check` clean. All eight canonical outcomes still match the
+  unchanged oracle. Independent re-verification remains pending.
+
 ### Phase 3C — API integration readiness (offline; no live call made)
 Readiness only: the provider binding is now verified against the installed SDK and
 `claude-haiku-5-5` and covered by offline adapter tests, plus a minimal

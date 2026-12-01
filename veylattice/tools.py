@@ -81,6 +81,8 @@ UNKNOWN_TOOL = "unknown_tool"
 INVALID_ARGUMENTS = "invalid_arguments"
 SCOPE_DENIED = "scope_denied"
 INCOMPLETE_INVESTIGATION = "incomplete_investigation"
+POLICY_NOT_RETRIEVED = "policy_not_retrieved"
+VALIDATION_NOT_CURRENT = "validation_not_current"
 REQUEST_MISMATCH = "request_mismatch"
 OUTCOME_MISMATCH = "outcome_mismatch"
 UNSUPPORTED_ACTION = "unsupported_action"
@@ -298,6 +300,14 @@ class RetrievalLedger:
         self._entities: dict[str, Any] = {}  # key -> record | None
         self._related: dict[str, tuple] = {}  # key -> tuple of records
         self._attempted: set[str] = set()
+        # Monotonic counter bumped on every recorded retrieval, so a validation
+        # taken at one state can be detected as stale after later retrieval.
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """A token for the current retrieval state (bumps on each recording)."""
+        return self._revision
 
     # -- recording --------------------------------------------------------- #
 
@@ -308,11 +318,13 @@ class RetrievalLedger:
             raise ValueError(f"record_id {record_id!r} is not the scoped {record_type} reference")
         self._entities[category.key] = record
         self._attempted.add(category.key)
+        self._revision += 1
 
     def record_related(self, record_type: str, records: tuple) -> None:
         category = self._category_for(record_type, "related")
         self._related[category.key] = tuple(records)
         self._attempted.add(category.key)
+        self._revision += 1
 
     def _category_for(self, record_type: str, kind: str) -> _Category:
         for category in self._plan:
@@ -431,6 +443,13 @@ class ToolSession:
         self._repo = repository
         self._request = repository.get_request(request_id)
         self._ledger = RetrievalLedger(self._request)
+        # Mandatory tool-activity tracking (ARCHITECTURE.md "Tool contracts"):
+        # a recommendation is valid only after the policy has been retrieved and
+        # the deterministic validation has succeeded against the CURRENT ledger
+        # state. ``_validation_revision`` records the ledger revision at the last
+        # successful ``validate_request``; later retrieval makes it stale.
+        self._policy_retrieved = False
+        self._validation_revision: int | None = None
 
     @property
     def request(self) -> BusinessRequest:
@@ -439,6 +458,19 @@ class ToolSession:
     @property
     def ledger(self) -> RetrievalLedger:
         return self._ledger
+
+    @property
+    def policy_retrieved(self) -> bool:
+        """Whether ``get_policy`` has been successfully called at least once."""
+        return self._policy_retrieved
+
+    @property
+    def validation_is_current(self) -> bool:
+        """Whether ``validate_request`` succeeded against the current ledger state."""
+        return (
+            self._validation_revision is not None
+            and self._validation_revision == self._ledger.revision
+        )
 
     # -- tool schemas ------------------------------------------------------ #
 
@@ -629,6 +661,7 @@ class ToolSession:
     def _get_policy(self) -> ToolResult:
         workflow = self._request.workflow
         catalogue = self._repo.catalogue
+        self._policy_retrieved = True
         checks = [
             {
                 "check_id": check_id,
@@ -665,6 +698,9 @@ class ToolSession:
             evaluation = policies.evaluate(self._request, evidence, self._repo.catalogue)
         except (policies.EvidenceIntegrityError, TypeError) as exc:
             return _error(VALIDATE_REQUEST, INVALID_ARGUMENTS, str(exc))
+        # Bind this successful validation to the current ledger state; later
+        # retrieval activity bumps the ledger revision and makes it stale.
+        self._validation_revision = self._ledger.revision
         return ToolResult(
             tool=VALIDATE_REQUEST,
             ok=True,
@@ -694,6 +730,23 @@ class ToolSession:
                 INCOMPLETE_INVESTIGATION,
                 "cannot recommend before retrieving all required records",
                 missing_record_types=list(missing),
+            )
+
+        # 2a. Mandatory tool activity: the policy must have been retrieved and the
+        #     deterministic validation must have succeeded against the CURRENT
+        #     ledger state. This blocks a guessed outcome that skips get_policy or
+        #     validate_request, and a validation made stale by later retrieval.
+        if not self._policy_retrieved:
+            return _error(
+                SUBMIT_RECOMMENDATION,
+                POLICY_NOT_RETRIEVED,
+                "retrieve the applicable policy with get_policy before recommending",
+            )
+        if not self.validation_is_current:
+            return _error(
+                SUBMIT_RECOMMENDATION,
+                VALIDATION_NOT_CURRENT,
+                "call validate_request on the current evidence before recommending",
             )
 
         # 3. Recompute the canonical outcome from the observed evidence.
@@ -733,29 +786,34 @@ class ToolSession:
                 f"unknown policy reference(s): {bad_refs}",
             )
 
-        # 6. Findings must cite real checks and evidence, and every failed or
-        #    blocked check must be represented.
-        valid_check_ids = {c.check_id for c in evaluation.checks}
-        valid_evidence_ids: set[str] = set()
-        for check in evaluation.checks:
-            valid_evidence_ids.update(check.evidence_refs)
-        for entry in evidence.retrieval:
-            if entry.record_id is not None:
-                valid_evidence_ids.add(entry.record_id)
+        # 6. Findings must cite real checks and only evidence that supports the
+        #    SPECIFIC cited check (not any evidence from the case), and every
+        #    failed or blocked check must be represented. A check whose canonical
+        #    evidence set is empty (e.g. a blocked dependency) admits no evidence
+        #    references at all.
+        canonical_evidence: dict[str, frozenset[str]] = {
+            c.check_id: frozenset(c.evidence_refs) for c in evaluation.checks
+        }
 
         for finding in args.findings:
-            if finding.check_id not in valid_check_ids:
+            if finding.check_id not in canonical_evidence:
                 return _error(
                     SUBMIT_RECOMMENDATION,
                     INVALID_FINDING,
                     f"finding cites unknown check_id {finding.check_id!r}",
                 )
-            bad_ev = [ref for ref in finding.evidence_refs if ref not in valid_evidence_ids]
+            allowed_for_check = canonical_evidence[finding.check_id]
+            bad_ev = [ref for ref in finding.evidence_refs if ref not in allowed_for_check]
             if bad_ev:
+                detail = (
+                    "cites evidence that does not support this check"
+                    if allowed_for_check
+                    else "cites evidence but this check has no supporting evidence"
+                )
                 return _error(
                     SUBMIT_RECOMMENDATION,
                     INVALID_FINDING,
-                    f"finding for {finding.check_id!r} cites unknown evidence: {bad_ev}",
+                    f"finding for {finding.check_id!r} {detail}: {bad_ev}",
                 )
 
         cited = {f.check_id for f in args.findings}

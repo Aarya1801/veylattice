@@ -168,6 +168,22 @@ class TransportError(Exception):
         self.transient = transient
 
 
+class MalformedResponseError(Exception):
+    """A structurally invalid model response that must be rejected before dispatch.
+
+    Raised at the SDK-adapter boundary (unsupported blocks, non-mapping tool
+    inputs, missing/oversized/duplicate tool-use IDs or names, negative usage) and
+    at the orchestration boundary. It is distinct from :class:`TransportError` so
+    the loop can fail with ``MALFORMED_RESPONSE`` rather than a provider error.
+    """
+
+
+# Bounds on native tool-use identifiers/names in a provider response.
+_MAX_TOOL_USE_ID = 256
+_MAX_TOOL_NAME = 128
+_SUPPORTED_BLOCK_TYPES = frozenset({"text", "tool_use", "thinking", "redacted_thinking"})
+
+
 class ModelTransport(Protocol):
     """The seam between the loop and any model provider.
 
@@ -242,16 +258,38 @@ def build_live_transport(
 
 
 def _classify_sdk_error(exc: Exception) -> TransportError:
-    """Map an Anthropic SDK exception to a transient/permanent transport error."""
+    """Map an Anthropic SDK exception to a transient/permanent transport error.
+
+    Classification uses the installed SDK's own exception taxonomy and documented
+    retry semantics (``anthropic`` 2.14.0): connection/timeout errors
+    (``APIConnectionError`` and its ``APITimeoutError``/``RequestTimeoutError``
+    subclasses), the explicit ``RetryableError`` base, all server errors
+    (``InternalServerError`` and its ``ServiceUnavailableError`` /
+    ``GatewayTimeoutError`` / ``OverloadedError`` subclasses), and HTTP 408 / 409 /
+    429 / 5xx are transient (eligible for the single investigation-wide retry).
+    Everything else — auth, 400, 404, and any non-SDK exception — is permanent.
+    SDK auto-retries are disabled, so this is the only retry decision.
+    """
     name = type(exc).__name__
-    transient_names = {
-        "APITimeoutError",
-        "APIConnectionError",
-        "RateLimitError",
-        "InternalServerError",
-    }
+    try:
+        import anthropic
+
+        transient_types = tuple(
+            cls
+            for cls in (
+                getattr(anthropic, "APIConnectionError", None),
+                getattr(anthropic, "RetryableError", None),
+                getattr(anthropic, "InternalServerError", None),
+            )
+            if isinstance(cls, type)
+        )
+    except ImportError:  # pragma: no cover - anthropic is a hard dependency
+        transient_types = ()
+
     status = getattr(exc, "status_code", None)
-    transient = name in transient_names or (isinstance(status, int) and status >= 500)
+    transient = bool(transient_types and isinstance(exc, transient_types)) or (
+        isinstance(status, int) and (status in (408, 409, 429) or status >= 500)
+    )
     return TransportError(f"{name}: {exc}", transient=transient)
 
 
@@ -260,15 +298,31 @@ def _response_from_sdk(message: Any) -> ModelResponse:
 
     Only ``text`` and ``tool_use`` blocks are surfaced; any thinking/reasoning
     blocks are deliberately dropped (no hidden reasoning is exposed or stored).
+    The raw payload is validated structurally (supported block types, mapping tool
+    inputs, bounded/unique tool-use IDs and names, non-negative integer usage); a
+    malformed payload raises :class:`MalformedResponseError` before any dispatch.
     """
     blocks: list[TextBlock | ToolUseBlock] = []
     for b in getattr(message, "content", []) or []:
         btype = getattr(b, "type", None)
+        if btype not in _SUPPORTED_BLOCK_TYPES:
+            raise MalformedResponseError(f"unsupported content block type {btype!r}")
         if btype == "text":
-            blocks.append(TextBlock(text=b.text))
+            text = getattr(b, "text", None)
+            if not isinstance(text, str):
+                raise MalformedResponseError("text block has a non-string body")
+            blocks.append(TextBlock(text=text))
         elif btype == "tool_use":
-            raw = b.input
-            blocks.append(ToolUseBlock(id=b.id, name=b.name, input=dict(raw) if raw else {}))
+            raw = getattr(b, "input", None)
+            if not isinstance(raw, Mapping):
+                raise MalformedResponseError("tool_use input is not a mapping")
+            blocks.append(
+                ToolUseBlock(
+                    id=getattr(b, "id", None), name=getattr(b, "name", None), input=dict(raw)
+                )
+            )
+        # thinking / redacted_thinking blocks are dropped (no reasoning exposed).
+
     usage = getattr(message, "usage", None)
     model_usage = ModelUsage(
         input_tokens=getattr(usage, "input_tokens", None),
@@ -276,12 +330,42 @@ def _response_from_sdk(message: Any) -> ModelResponse:
         cache_read_tokens=getattr(usage, "cache_read_input_tokens", None),
         cache_creation_tokens=getattr(usage, "cache_creation_input_tokens", None),
     )
-    return ModelResponse(
+    response = ModelResponse(
         stop_reason=getattr(message, "stop_reason", None),
         content=tuple(blocks),
         usage=model_usage,
         model=getattr(message, "model", _DEFAULT_MODEL),
     )
+    _validate_response(response)
+    return response
+
+
+def _validate_response(response: ModelResponse) -> None:
+    """Reject a structurally malformed response before any tool is dispatched.
+
+    Enforced at the orchestration boundary too (so preconstructed responses from a
+    test double are checked as well as SDK-normalised ones): usage integers are
+    non-negative, and every tool-use block has a non-empty, bounded, unique ID and
+    a non-empty, bounded name over a mapping input.
+    """
+    u = response.usage
+    for value in (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_creation_tokens):
+        if value is not None and (not isinstance(value, int) or value < 0):
+            raise MalformedResponseError("usage contains a negative or non-integer token count")
+
+    seen_ids: set[str] = set()
+    for block in response.content:
+        if not isinstance(block, ToolUseBlock):
+            continue
+        if not isinstance(block.id, str) or not (0 < len(block.id) <= _MAX_TOOL_USE_ID):
+            raise MalformedResponseError("tool_use id is missing, empty or oversized")
+        if block.id in seen_ids:
+            raise MalformedResponseError(f"duplicate tool_use id {block.id!r}")
+        seen_ids.add(block.id)
+        if not isinstance(block.name, str) or not (0 < len(block.name) <= _MAX_TOOL_NAME):
+            raise MalformedResponseError("tool_use name is missing, empty or oversized")
+        if not isinstance(block.input, Mapping):
+            raise MalformedResponseError("tool_use input is not a mapping")
 
 
 # --------------------------------------------------------------------------- #
@@ -533,6 +617,15 @@ class Investigator:
         tools = tuple(session.tool_schemas())
         while True:
             response = self._invoke_model(run, tools)
+            # P1-3: recheck the overall deadline as soon as the provider returns
+            # (usage already accounted), before interpreting or dispatching content.
+            self._enforce_deadline(run)
+            # P2-3: a structurally malformed response is rejected before dispatch.
+            try:
+                _validate_response(response)
+            except MalformedResponseError as exc:
+                raise _Terminate(FailureReason.MALFORMED_RESPONSE, str(exc)) from exc
+
             tool_uses = response.tool_use_blocks()
 
             if not tool_uses:
@@ -553,13 +646,17 @@ class Investigator:
             results, budget_hit = self._execute_tool_uses(session, run, tool_uses)
             run.messages.append({"role": "user", "content": results})
 
-            if run.accepted_args is not None:
-                return  # success; the finaliser verifies and builds the receipt
+            # P1-4: the tool budget takes precedence over an acceptance in the same
+            # response — a response that overflows the remaining budget never yields
+            # a successful receipt.
             if budget_hit:
                 raise _Terminate(
                     FailureReason.TOOL_INVOCATIONS_EXHAUSTED,
                     f"tool invocation budget of {self._max_tools} exhausted",
                 )
+            if run.accepted_args is not None:
+                self._enforce_deadline(run)  # P1-3: must not finalise past the deadline
+                return  # success; the finaliser verifies and builds the receipt
 
     def _execute_tool_uses(
         self,
@@ -571,14 +668,19 @@ class Investigator:
         results: list[dict[str, Any]] = []
         budget_hit = False
         for block in tool_uses:
+            # P1-3: enforce the overall deadline between tool dispatches.
+            self._enforce_deadline(run)
+
+            # P1-4: budget precedence — once the budget is exhausted, no further
+            # block is dispatched, regardless of an acceptance in this response.
             if run.tool_invocations >= self._max_tools:
                 budget_hit = True
                 results.append(_tool_result_block(block.id, _budget_error(), is_error=True))
                 continue
 
-            # A second accepted submission, or any submission after acceptance, is
-            # rejected without dispatch (reject extra/conflicting final submissions).
-            if run.accepted_args is not None and block.name == SUBMIT_RECOMMENDATION:
+            # P1-4: after an accepted submission, reject every subsequent block
+            # (submission or ordinary call) without dispatching it.
+            if run.accepted_args is not None:
                 results.append(
                     _tool_result_block(block.id, _already_accepted_error(), is_error=True)
                 )
@@ -625,7 +727,6 @@ class Investigator:
                 f"(conservative chars/4 estimate)",
             )
 
-        transient_used = 0
         while True:
             if run.model_attempts >= self._max_attempts:
                 raise _Terminate(
@@ -642,15 +743,21 @@ class Investigator:
             run.model_attempts += 1
             try:
                 response = self._transport.create_message(request, timeout_s=remaining)
+            except MalformedResponseError as exc:
+                # A malformed provider payload at the adapter boundary is not a
+                # provider transport failure; reject it explicitly.
+                raise _Terminate(FailureReason.MALFORMED_RESPONSE, str(exc)) from exc
             except TransportError as exc:
+                # P1-2: the single transient retry is counted investigation-wide
+                # (stored on the run), not reset for each model turn.
                 retry_ok = (
                     exc.transient
-                    and transient_used < MAX_TRANSIENT_RETRIES
+                    and run.transient_retries_used < MAX_TRANSIENT_RETRIES
                     and run.model_attempts < self._max_attempts
                     and self._remaining(run) > 0
                 )
                 if retry_ok:
-                    transient_used += 1
+                    run.transient_retries_used += 1
                     continue
                 raise _Terminate(FailureReason.PROVIDER_ERROR, str(exc)) from exc
             except Exception as exc:  # any non-transport error is a permanent failure
@@ -664,6 +771,14 @@ class Investigator:
     def _remaining(self, run: _RunState) -> float:
         return self._deadline_seconds - (self._now() - run.start)
 
+    def _enforce_deadline(self, run: _RunState) -> None:
+        """Raise if the overall deadline has passed (P1-3)."""
+        if self._remaining(run) <= 0:
+            raise _Terminate(
+                FailureReason.DEADLINE_EXCEEDED,
+                f"overall deadline of {self._deadline_seconds}s exceeded",
+            )
+
     # -- finalisation ------------------------------------------------------ #
 
     def _finish_success(self, session: ToolSession, run: _RunState) -> InvestigationResult:
@@ -672,15 +787,33 @@ class Investigator:
         args = run.accepted_args
         assert args is not None
 
+        # P1-3: an investigation that has already exceeded the overall deadline must
+        # not return success, even if a recommendation was accepted.
+        if self._remaining(run) <= 0:
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.DEADLINE_EXCEEDED,
+                f"overall deadline of {self._deadline_seconds}s exceeded before finalisation",
+            )
+
         # Mandatory tool activity must have genuinely occurred: the ledger is built
-        # only from real dispatch, and completeness means every required scoped
-        # retrieval was actually performed by the model's tool calls.
+        # only from real dispatch, completeness means every required scoped retrieval
+        # was actually performed, and (P1-1) the policy must have been retrieved and
+        # the deterministic validation must be current against the observed ledger.
         if not session.ledger.is_complete():
             return self._finish_failure(
                 session,
                 run,
                 FailureReason.VERIFICATION_FAILED,
                 "recommendation accepted but required retrievals are incomplete",
+            )
+        if not session.policy_retrieved or not session.validation_is_current:
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.VERIFICATION_FAILED,
+                "recommendation accepted without current policy retrieval and validation",
             )
 
         evidence = session.ledger.build_evidence()
@@ -712,6 +845,15 @@ class Investigator:
                 "accepted outcome does not match the outcome recomputed from observed evidence",
             )
 
+        # P1-3: recheck the deadline immediately before constructing the receipt.
+        if self._remaining(run) <= 0:
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.DEADLINE_EXCEEDED,
+                f"overall deadline of {self._deadline_seconds}s exceeded before receipt build",
+            )
+
         # Build the receipt through the authoritative snapshot (the repository).
         receipt = policies.build_receipt(
             session.request,
@@ -728,6 +870,15 @@ class Investigator:
                 run,
                 FailureReason.VERIFICATION_FAILED,
                 f"receipt did not verify ({receipt.verification_status})",
+            )
+
+        # P1-3: and once more after receipt construction, before claiming success.
+        if self._remaining(run) <= 0:
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.DEADLINE_EXCEEDED,
+                f"overall deadline of {self._deadline_seconds}s exceeded after receipt build",
             )
 
         return InvestigationResult(
@@ -789,6 +940,8 @@ class _RunState:
     usage: UsageAccount = field(default_factory=UsageAccount)
     model_attempts: int = 0
     tool_invocations: int = 0
+    # The single transient retry is consumed investigation-wide, not per turn (P1-2).
+    transient_retries_used: int = 0
     estimated_input_peak: int = 0
     accepted_args: dict[str, Any] | None = None
 
