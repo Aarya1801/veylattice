@@ -63,10 +63,24 @@ Non-negotiables:
   (`policies.build_receipt`). **Offline only: no live API call, no approval
   service, no UI. Stopped at the Phase 3B checkpoint; not committed (awaiting owner
   approval).**
-- **Remaining Phase 3 (NOT yet implemented):** the owner-authorised **live** smoke
-  test (`AnthropicTransport` is implemented but never exercised offline, so its
-  live/SDK compatibility is unverified) and the live evaluation batch preflight/
-  caps (8 cases, 10 attempts/case) which belong to the Phase 6 evaluation runner.
+- **Phase 3C (API integration readiness) — IMPLEMENTED (not yet reviewed, not
+  committed).** Offline readiness only; **no live/paid call has been made.** SDK/
+  model compatibility is now verified offline against `anthropic` 2.14.0 and
+  `claude-haiku-5-5` (create kwargs accepted, model id known, `thinking` disabled is
+  the valid config). Added `agent.build_live_transport` (client built with
+  `max_retries=0`; key passed straight to the SDK, never logged), `config.read_env_file`
+  (application-local `.env`; key never stored in `Settings`), and the owner-triggered
+  one-case live smoke test (`run_live_smoke`/`format_smoke_report`/`main`, i.e.
+  `uv run python -m veylattice.agent --case <ID> --confirm-live`). `AnthropicTransport`
+  is now exercised offline via a fake client. `tests/test_agent.py` (+18). `uv run pytest`
+  = **212 passed**; Ruff lint/format, `uv lock --check`, `uv sync --locked` and
+  `git diff --check` all clean. **Stopped at the Phase 3C readiness checkpoint; the
+  live smoke test is NOT executed and awaits explicit owner authorisation.**
+- **Remaining before a live claim:** the owner must run the one-case smoke test with
+  purchased credits (model id `claude-haiku-5-5` and SDK compatibility confirmed; the
+  `AnthropicTransport` request/usage mapping and `thinking` disable remain unexercised
+  against a real endpoint until then). The live evaluation batch preflight/caps (8
+  cases, 10 attempts/case) belong to the Phase 6 evaluation runner.
 - **Phases 4–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -211,6 +225,21 @@ now, run_id_factory, max_*...)` runs one bounded investigation via
   (estimate only; pricing dated 2026-11-27), ordered `ToolCallTrace` (no
   chain-of-thought), attempt/invocation counts, peak estimated input, elapsed time.
 
+Phase 3C API-integration readiness (same module; no live call yet):
+- `build_live_transport(api_key, *, model, timeout, thinking)` — constructs
+  `anthropic.Anthropic(max_retries=0, timeout=…)` (SDK retries disabled; `anthropic`
+  imported lazily) and returns an `AnthropicTransport`. The key is passed straight to
+  the SDK and never logged/stored.
+- `config.read_env_file(path=None)` — reads the git-ignored `.env` via `python-dotenv`;
+  the key is used only to build the transport and is never stored in `Settings`.
+- `run_live_smoke(case_id, *, api_key=None, model, data_dir=None, transport=None)` —
+  one investigation for one case (inject `transport` for offline tests), plus
+  `format_smoke_report(result)` and a `main()` CLI. The live smoke test command is
+  `uv run python -m veylattice.agent --case <ID> --confirm-live`. A single
+  investigation may make **several** paid API requests (one per model attempt, bounded
+  by the execution limits); it refuses without `--confirm-live` and makes no request,
+  and it never reads the oracle or batches *cases*.
+
 Interaction: UI → service (Phase 4) → `Investigator`/`ToolSession` → repository
 (scoped reads) and policies (pure). The model reaches data only through the five
 tools via `ToolSession`, never through `FixtureRepository` directly, and the
@@ -281,33 +310,41 @@ into the agent's system prompt or runtime context.**
   engines, Decision Receipt model + authoritative, snapshot-bound verification with
   retrieval-ledger validation and request/evidence snapshot binding, config helpers,
   SQLite schema (with composite FKs) + seeding, oracle loader, the five native tool
-  schemas + typed validation + request-scoped dispatch + retrieval ledger (3A), and
-  the offline agent orchestration loop + provider-independent model interface +
-  investigator prompt (3B). 194 offline tests.
+  schemas + typed validation + request-scoped dispatch + retrieval ledger (3A), the
+  offline agent orchestration loop + provider-independent model interface +
+  investigator prompt (3B), and the API-integration readiness — SDK/model
+  compatibility verified offline, live-transport factory with SDK retries disabled,
+  application-local `.env` reading, and the owner-triggered one-case live smoke-test
+  command (3C). 212 offline tests.
 - **Authoritative `verify_receipt` is deterministic domain verification only.** It does
   NOT by itself prove a genuine agent run. The Phase 3B loop now additionally verifies
   the current-investigation retrieval ledger (from actual dispatch), rebuilds evidence
   from the observed ledger, recomputes and matches the final recommendation against
   observed execution, and builds the receipt only through the authoritative snapshot.
-- **`AnthropicTransport` is never exercised offline.** Its live/SDK/model
-  compatibility (message/usage shapes, `thinking` disable, timeout) is unverified
-  until the owner authorises a live smoke test. The loop carries no silent
-  live→offline fallback: provider/timeout/budget/malformed failures are explicit.
+- **`AnthropicTransport` is now exercised offline** (fake client) and SDK/model
+  compatibility is verified against `anthropic` 2.14.0 / `claude-haiku-5-5` (create
+  kwargs, model id, `thinking` disabled config, retry disabling, error classification).
+  What remains unverified is only the **real endpoint round-trip** (actual message/
+  usage payloads from a paid call), pending the owner-authorised smoke test. The loop
+  carries no silent live→offline fallback: provider/timeout/budget/malformed failures
+  are explicit.
 - **Independent review of Phase 2 is COMPLETE (PASS).** Codex independently reviewed
   `c2d1a58..95fe189`, confirmed all nine findings resolved at their intended
   boundaries (117 tests passed, Ruff + `git diff --check` clean, no material
   regressions), and Phase 2 is formally accepted. The next independent review is
-  planned for Phase 6 (see §10). Phase 3A and 3B have not yet been independently
+  planned for Phase 6 (see §10). Phase 3A, 3B and 3C have not yet been independently
   reviewed.
-- Deferred: the owner-authorised **live** smoke test and the live evaluation batch
-  caps (8 cases, 10 attempts/case — these belong to the Phase 6 evaluation runner,
-  not the per-case loop); approval service, state machine, atomic decision/action
-  recording, restart recovery (Phase 4); UI (Phase 5); live evaluation (Phase 6);
-  release assets (Phase 7).
+- Deferred: **executing** the owner-authorised one-case live smoke test
+  (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
+  credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these
+  belong to the Phase 6 evaluation runner, not the per-case loop); approval service,
+  state machine, atomic decision/action recording, restart recovery (Phase 4); UI
+  (Phase 5); live evaluation (Phase 6); release assets (Phase 7).
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;
   revisit before any packaged distribution in Phase 7).
-- No live model call has been made; SDK/model compatibility is unverified.
+- No live model call has been made. SDK/model compatibility is verified offline; only
+  the real paid round-trip is unverified until the owner runs the smoke test.
 
 ## 8. Phase 3 starting instructions
 The next session must: inspect git state; read the authoritative docs (§2), this

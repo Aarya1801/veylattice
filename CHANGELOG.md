@@ -1,5 +1,51 @@
 # Changelog
 ## Unreleased
+### Phase 3C — API integration readiness (offline; no live call made)
+Readiness only: the provider binding is now verified against the installed SDK and
+`claude-haiku-5-5` and covered by offline adapter tests, plus a minimal
+owner-triggered live smoke-test command. **No live/paid API call is made here**;
+no new dependencies; no unrelated refactoring. Frozen planning docs, fixtures and
+the evaluation oracle are unchanged, and all Phase 2 / 3A / 3B integrity guarantees
+are preserved.
+- **SDK/model compatibility verified (offline):** against `anthropic` 2.14.0 —
+  `messages.create` accepts every kwarg the adapter sends
+  (`model/system/messages/tools/tool_choice/max_tokens/thinking/timeout`);
+  `claude-haiku-5-5` is a known model id; `thinking={"type":"disabled"}` is the
+  valid `ThinkingConfigDisabledParam` (Haiku 5.5 has no separate effort create-param,
+  so disabled thinking is the compatible setting); temperature/top_p/top_k are
+  omitted; thinking/reasoning blocks are dropped on normalisation.
+- **`build_live_transport(api_key, *, model, timeout, thinking)` (`veylattice/agent.py`):**
+  constructs `anthropic.Anthropic(max_retries=0, timeout=…)` so **SDK automatic
+  retries are disabled** (the loop's single transient retry is the only retry); the
+  key is passed straight to the SDK and never logged or stored; `anthropic` is
+  imported lazily. The `AnthropicTransport` pragmas were removed — it is now
+  exercised offline via a fake client.
+- **Application-local `.env` credentials (`veylattice/config.read_env_file`):** reads
+  `.env` (git-ignored) with `python-dotenv` into a dict used only to pass the key to
+  the SDK; the raw key is never stored in `Settings` (only `has_api_key`), echoed or
+  committed.
+- **Owner-triggered live smoke test (`run_live_smoke` + `format_smoke_report` +
+  `main`):** `uv run python -m veylattice.agent --case <ID> --confirm-live` runs one
+  investigation for one explicitly selected synthetic case and prints the actual tool
+  activity, receipt verification, token usage and estimated cost. A single
+  investigation may make **several** paid API requests — one per model attempt —
+  bounded by the existing execution limits (up to 10 model attempts). Without
+  `--confirm-live` it refuses and makes no request; without a key it errors. It never
+  reads the oracle and never batches/loops *cases* (batch caps remain the Phase 6
+  evaluation runner's job).
+- **Offline SDK adapter tests (`tests/test_agent.py`, +18):** installed-SDK kwarg/
+  model compatibility; native tool calls and tool-result messages forwarded verbatim;
+  response normalisation (thinking dropped) and usage accounting incl. cache tokens;
+  thinking disabled + overridable; `build_live_transport` disabling SDK retries;
+  per-call timeout pass-through; provider-error classification over the real SDK
+  exception classes (rate-limit/5xx/timeout/connection → transient; auth/400 →
+  permanent; unknown → permanent); no silent fallback on a provider error (explicit
+  failure, no receipt); application-local `.env` credentials never persisted; and the
+  smoke-test CLI guard + offline wiring via an injected transport.
+- Verification: `uv lock --check`, `uv sync --locked`, `uv run ruff check .`,
+  `uv run ruff format --check .` pass; `uv run pytest` = **212 passed** (194 prior +
+  18 new); `git diff --check` clean. No live/paid API call was made.
+
 ### Phase 3B — Offline-capable agent orchestration
 Second authorised portion of Phase 3: the bounded investigation loop that drives
 a Claude model through the five native tools and, on success, builds an

@@ -14,12 +14,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import anthropic
 import pytest
 
-from veylattice import agent
+from veylattice import agent, config
 from veylattice.agent import (
     FailureReason,
     Investigator,
+    ModelRequest,
     ModelResponse,
     ModelUsage,
     TextBlock,
@@ -29,6 +31,7 @@ from veylattice.agent import (
 from veylattice.evaluation import load_expected_results
 from veylattice.models import Outcome, VerificationStatus, Workflow
 from veylattice.repository import FixtureRepository
+from veylattice.tools import ToolSession
 
 EXPECTED = load_expected_results()
 
@@ -610,3 +613,255 @@ def test_unknown_usage_stays_unknown(repo: FixtureRepository) -> None:
     assert result.succeeded
     assert result.usage["input_tokens"] is None  # unknown propagated
     assert result.estimated_cost_usd is None  # cannot cost unknown usage
+
+
+# --------------------------------------------------------------------------- #
+# Phase 3C: offline SDK adapter tests (fake Anthropic client; no live call)
+# --------------------------------------------------------------------------- #
+
+# A non-credential placeholder; it is never a real key and never sent anywhere.
+_DUMMY_KEY = "sk-ant-PLACEHOLDER-not-a-real-key"
+
+
+class _Blk:
+    """A duck-typed SDK content block (text / tool_use / thinking)."""
+
+    def __init__(self, **kw) -> None:
+        self.__dict__.update(kw)
+
+
+class _FakeUsage:
+    def __init__(self, input_tokens=120, output_tokens=30, cache_read=5, cache_creation=0) -> None:
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cache_read_input_tokens = cache_read
+        self.cache_creation_input_tokens = cache_creation
+
+
+class _FakeMessage:
+    def __init__(self, content, stop_reason="tool_use", usage=None, model="claude-haiku-5-5"):
+        self.content = content
+        self.stop_reason = stop_reason
+        self.usage = usage if usage is not None else _FakeUsage()
+        self.model = model
+
+
+class _FakeMessages:
+    def __init__(self, response=None, raises=None) -> None:
+        self._response = response
+        self._raises = raises
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self._raises is not None:
+            raise self._raises
+        return self._response
+
+
+class _FakeClient:
+    """A stand-in for ``anthropic.Anthropic`` that records create() kwargs."""
+
+    def __init__(self, response=None, raises=None) -> None:
+        self.messages = _FakeMessages(response, raises)
+
+
+def _sdk_exception(name: str) -> Exception:
+    """A real SDK exception instance built via __new__ (its __init__ needs a
+    response object the installed SDK cannot construct without httpx)."""
+    cls = getattr(anthropic, name)
+    return cls.__new__(cls)
+
+
+def test_installed_sdk_accepts_transport_kwargs() -> None:
+    import inspect
+
+    from anthropic.resources.messages import Messages
+
+    params = set(inspect.signature(Messages.create).parameters)
+    for key in (
+        "model",
+        "system",
+        "messages",
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "thinking",
+        "timeout",
+    ):
+        assert key in params, key
+    # claude-haiku-5-5 is a known model id in the installed SDK.
+    model_module = __import__("anthropic.types.model", fromlist=["x"])
+    assert "claude-haiku-5-5" in inspect.getsource(model_module)
+
+
+def test_transport_forwards_tools_and_tool_result_messages(repo: FixtureRepository) -> None:
+    tools = tuple(ToolSession(repo, "IT-001").tool_schemas())
+    messages = (
+        {"role": "user", "content": [{"type": "text", "text": "investigate"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "get_policy", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "{}"}],
+        },
+    )
+    request = ModelRequest(
+        model="claude-haiku-5-5", system="SYSTEM", messages=messages, tools=tools
+    )
+    response_msg = _FakeMessage(
+        content=[_Blk(type="tool_use", id="t2", name="validate_request", input={})]
+    )
+    client = _FakeClient(response=response_msg)
+    transport = agent.AnthropicTransport(client)
+
+    resp = transport.create_message(request, timeout_s=42.0)
+
+    kw = client.messages.calls[0]
+    assert kw["model"] == "claude-haiku-5-5"
+    assert kw["system"] == "SYSTEM"
+    assert kw["messages"] == list(messages)  # tool_use + tool_result preserved verbatim
+    assert kw["tools"] == list(tools) and len(kw["tools"]) == 5
+    assert kw["tool_choice"] == {"type": "auto"}
+    assert kw["max_tokens"] == agent.MAX_TOKENS_PER_RESPONSE
+    assert kw["thinking"] == {"type": "disabled"}
+    assert kw["timeout"] == 42.0  # bounded by the loop's remaining deadline
+    assert resp.tool_use_blocks()[0].name == "validate_request"
+
+
+def test_transport_normalises_response_and_drops_thinking() -> None:
+    content = [
+        _Blk(type="thinking", thinking="private chain of thought"),
+        _Blk(type="text", text="looking into it"),
+        _Blk(
+            type="tool_use",
+            id="t9",
+            name="get_entity",
+            input={"record_type": "supplier", "record_id": "SUP-014"},
+        ),
+    ]
+    usage = _FakeUsage(input_tokens=200, output_tokens=40, cache_read=10, cache_creation=3)
+    msg = _FakeMessage(content=content, usage=usage)
+    transport = agent.AnthropicTransport(_FakeClient(response=msg))
+
+    resp = transport.create_message(ModelRequest("claude-haiku-5-5", "S", (), ()), timeout_s=10.0)
+
+    # The thinking block is dropped (no hidden reasoning surfaced or stored).
+    assert len(resp.content) == 2
+    assert not any(getattr(b, "text", "") == "private chain of thought" for b in resp.content)
+    tu = resp.tool_use_blocks()[0]
+    assert tu.input == {"record_type": "supplier", "record_id": "SUP-014"}
+    assert resp.usage.input_tokens == 200
+    assert resp.usage.cache_read_tokens == 10
+    assert resp.usage.cache_creation_tokens == 3
+    account = agent.UsageAccount()
+    account.add(resp.usage)
+    account.add(resp.usage)
+    assert account.input_tokens == 400 and account.output_tokens == 80
+
+
+def test_transport_thinking_is_overridable() -> None:
+    msg = _FakeMessage(content=[_Blk(type="text", text="done")], stop_reason="end_turn")
+    client = _FakeClient(response=msg)
+    transport = agent.AnthropicTransport(client, thinking={"type": "enabled", "budget_tokens": 512})
+    transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+    assert client.messages.calls[0]["thinking"] == {"type": "enabled", "budget_tokens": 512}
+
+
+def test_build_live_transport_disables_sdk_retries() -> None:
+    transport = agent.build_live_transport(_DUMMY_KEY, model="claude-haiku-5-5", timeout=55.0)
+    client = transport._client  # inspect the client the factory constructed
+    assert client.max_retries == 0  # SDK automatic retries disabled
+    assert client.timeout == 55.0
+
+
+@pytest.mark.parametrize(
+    ("exc_name", "expected_transient"),
+    [
+        ("RateLimitError", True),
+        ("InternalServerError", True),
+        ("APITimeoutError", True),
+        ("APIConnectionError", True),
+        ("AuthenticationError", False),
+        ("BadRequestError", False),
+    ],
+)
+def test_provider_error_classification(exc_name: str, expected_transient: bool) -> None:
+    client = _FakeClient(raises=_sdk_exception(exc_name))
+    transport = agent.AnthropicTransport(client)
+    with pytest.raises(TransportError) as excinfo:
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+    assert excinfo.value.transient is expected_transient
+
+
+def test_unknown_exception_is_classified_permanent() -> None:
+    transport = agent.AnthropicTransport(_FakeClient(raises=ValueError("unexpected")))
+    with pytest.raises(TransportError) as excinfo:
+        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+    assert excinfo.value.transient is False
+
+
+def test_no_silent_fallback_on_provider_error(repo: FixtureRepository) -> None:
+    # A real SDK auth error through the adapter must fail the whole run explicitly
+    # — there is no silent synthetic/offline fallback and no receipt.
+    transport = agent.AnthropicTransport(_FakeClient(raises=_sdk_exception("AuthenticationError")))
+    result = Investigator(transport, repo, run_id_factory=lambda: "RUN").investigate("IT-001")
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.PROVIDER_ERROR
+    assert result.receipt is None
+
+
+# --------------------------------------------------------------------------- #
+# Application-local .env credentials (never persisted, never printed)
+# --------------------------------------------------------------------------- #
+
+
+def test_env_file_credentials_are_application_local(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "ANTHROPIC_API_KEY=sk-ant-DUMMY-not-real\nVEYLATTICE_MODE=live\n", encoding="utf-8"
+    )
+    values = config.read_env_file(env_path)
+    assert values["ANTHROPIC_API_KEY"] == "sk-ant-DUMMY-not-real"
+
+    settings = config.load_settings({**values})
+    assert settings.has_api_key is True
+    # The raw key is never stored in Settings: it stays application-local.
+    assert "sk-ant-DUMMY-not-real" not in repr(settings)
+    assert "sk-ant-DUMMY-not-real" not in json.dumps(settings.model_dump(mode="json"), default=str)
+
+
+def test_read_env_file_absent_returns_empty(tmp_path: Path) -> None:
+    assert config.read_env_file(tmp_path / "nonexistent.env") == {}
+
+
+# --------------------------------------------------------------------------- #
+# Owner-triggered live smoke test: offline wiring and CLI guard
+# --------------------------------------------------------------------------- #
+
+
+def test_smoke_cli_refuses_without_confirmation(capsys) -> None:
+    rc = agent.main(["--case", "IT-001"])  # no --confirm-live: must not call out
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "PAID" in out and "--confirm-live" in out
+
+
+def test_run_live_smoke_requires_key_without_transport() -> None:
+    with pytest.raises(ValueError, match="API key"):
+        agent.run_live_smoke("IT-001")
+
+
+def test_run_live_smoke_offline_with_injected_transport(repo: FixtureRepository) -> None:
+    request = repo.get_request("IT-001")
+    transport = CallableTransport(Reactive(request))
+    result = agent.run_live_smoke("IT-001", transport=transport)
+    assert result.succeeded
+    report = agent.format_smoke_report(result)
+    assert "SUCCEEDED" in report
+    assert "verification_status=verified" in report
+    assert "get_policy" in report and "submit_recommendation" in report
+    assert "estimated_cost_usd=" in report
+    assert "token usage" in report

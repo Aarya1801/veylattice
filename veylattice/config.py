@@ -71,6 +71,24 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     )
 
 
+def read_env_file(path: Path | str | None = None) -> dict[str, str]:
+    """Read application-local ``.env`` credentials into a dict (never logged).
+
+    Only the application reads ``.env`` (git-ignored); the value is used solely to
+    pass the key explicitly to the SDK and is never stored in :class:`Settings`,
+    echoed, or committed. Returns an empty dict when no file is present. The raw
+    key is deliberately not returned by ``load_settings`` — callers that need it
+    (e.g. the owner-triggered live smoke test) read it from here and pass it
+    straight to the transport.
+    """
+    from dotenv import dotenv_values
+
+    target = Path(path) if path is not None else (find_repo_root() / ".env")
+    if not target.is_file():
+        return {}
+    return {key: value for key, value in dotenv_values(target).items() if value is not None}
+
+
 def content_hash(parts: Iterable[tuple[str, bytes]]) -> str:
     """Short, stable hash of named byte contents that were *actually loaded*.
 

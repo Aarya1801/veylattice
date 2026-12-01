@@ -47,16 +47,18 @@ the loop fails **explicitly** — there is no silent synthetic/offline fallback.
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import policies
+from . import config, policies
 from .models import BusinessRequest, DecisionReceipt, Outcome, VerificationStatus, Workflow
 from .repository import FixtureRepository
 from .tools import SUBMIT_RECOMMENDATION, ToolResult, ToolSession
@@ -196,6 +198,9 @@ class AnthropicTransport:
 
     def __init__(self, client: Any, *, thinking: Mapping[str, Any] | None = None) -> None:
         self._client = client
+        # "Low effort or disable thinking per supported SDK config": Haiku 5.5 has no
+        # separate effort create-param, so the compatible setting is a disabled
+        # ThinkingConfig ({"type": "disabled"}). Overridable for forward-compat.
         self._thinking = {"type": "disabled"} if thinking is None else dict(thinking)
 
     def create_message(self, request: ModelRequest, *, timeout_s: float) -> ModelResponse:
@@ -210,12 +215,33 @@ class AnthropicTransport:
                 thinking=self._thinking,
                 timeout=timeout_s,
             )
-        except Exception as exc:  # pragma: no cover - requires a live SDK/client
+        except Exception as exc:
             raise _classify_sdk_error(exc) from exc
         return _response_from_sdk(message)
 
 
-def _classify_sdk_error(exc: Exception) -> TransportError:  # pragma: no cover - live only
+def build_live_transport(
+    api_key: str,
+    *,
+    model: str = _DEFAULT_MODEL,
+    timeout: float = DEADLINE_SECONDS,
+    thinking: Mapping[str, Any] | None = None,
+) -> AnthropicTransport:
+    """Construct a live :class:`AnthropicTransport` with SDK retries disabled.
+
+    The ``api_key`` is passed straight to the SDK and never logged or stored. SDK
+    automatic retries are disabled (``max_retries=0``) so the loop's single
+    transient-retry policy is the only retry; the client default timeout is a
+    backstop (per-call requests are bounded by the remaining deadline). ``anthropic``
+    is imported lazily so the offline loop and its tests never require a client.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=api_key, max_retries=0, timeout=timeout)
+    return AnthropicTransport(client, thinking=thinking)
+
+
+def _classify_sdk_error(exc: Exception) -> TransportError:
     """Map an Anthropic SDK exception to a transient/permanent transport error."""
     name = type(exc).__name__
     transient_names = {
@@ -229,7 +255,7 @@ def _classify_sdk_error(exc: Exception) -> TransportError:  # pragma: no cover -
     return TransportError(f"{name}: {exc}", transient=transient)
 
 
-def _response_from_sdk(message: Any) -> ModelResponse:  # pragma: no cover - live only
+def _response_from_sdk(message: Any) -> ModelResponse:
     """Normalise an Anthropic ``Message`` into a provider-independent response.
 
     Only ``text`` and ``tool_use`` blocks are surfaced; any thinking/reasoning
@@ -826,3 +852,129 @@ def _public_recommendation(args: Mapping[str, Any]) -> dict[str, Any]:
         "policy_references": list(args.get("policy_references", ())),
         "communication_draft": args.get("communication_draft"),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Owner-triggered live smoke test (one explicitly selected synthetic case)
+# --------------------------------------------------------------------------- #
+
+
+def run_live_smoke(
+    case_id: str,
+    *,
+    api_key: str | None = None,
+    model: str = _DEFAULT_MODEL,
+    data_dir: Path | None = None,
+    transport: ModelTransport | None = None,
+) -> InvestigationResult:
+    """Run exactly one investigation for one explicitly selected synthetic case.
+
+    This is the single-case readiness harness. A live run builds the Anthropic
+    transport from ``api_key`` (never logged); a single investigation may make
+    **several** paid API requests — one per model attempt — bounded by the existing
+    execution limits (up to ``MAX_MODEL_ATTEMPTS``). Tests inject a ``transport``
+    double so nothing is spent offline. It never touches the evaluation oracle and
+    never caps/loops over multiple *cases* (the live batch caps belong to the
+    Phase 6 evaluation runner).
+    """
+    repo = FixtureRepository(data_dir)
+    if transport is None:
+        if not api_key:
+            raise ValueError("a live smoke test requires an API key (none supplied)")
+        transport = build_live_transport(api_key, model=model)
+    return Investigator(transport, repo, model=model).investigate(case_id)
+
+
+def format_smoke_report(result: InvestigationResult) -> str:
+    """Render the actual tool activity, receipt verification, usage and estimated cost."""
+    lines: list[str] = [
+        f"case={result.request_id} run_id={result.run_id} model={result.model}",
+        f"status={'SUCCEEDED' if result.succeeded else 'FAILED'} "
+        f"elapsed={result.elapsed_s:.3f}s "
+        f"model_attempts={result.model_attempts} tool_invocations={result.tool_invocations}",
+        "tool activity (observed):",
+    ]
+    if result.trace:
+        for t in result.trace:
+            status = "ok" if t.ok else f"ERROR:{t.error_code}"
+            detail = f" {t.detail}" if t.detail else ""
+            lines.append(f"  {t.index:>2}. {t.tool:<22} {status} {t.duration_ms:.1f}ms{detail}")
+    else:
+        lines.append("  (none)")
+
+    if result.succeeded and result.receipt is not None:
+        r = result.receipt
+        lines += [
+            "receipt verification:",
+            f"  verification_status={r.verification_status.value}",
+            f"  allowed_outcome={r.allowed_outcome.value} proposed_action="
+            f"{r.proposed_action.value if r.proposed_action else None}",
+            f"  coverage required={r.coverage.required} passed={r.coverage.passed} "
+            f"failed={r.coverage.failed} blocked={r.coverage.blocked}",
+            f"  fixture_version={r.fixture_version} policy_content_hash={r.policy_content_hash}",
+        ]
+    else:
+        reason = result.failure.reason.value if result.failure else "unknown"
+        message = result.failure.message if result.failure else ""
+        lines.append(f"failure: reason={reason} message={message}")
+
+    u = result.usage
+    lines += [
+        "token usage (cumulative; unknown stays unknown):",
+        f"  input={u['input_tokens']} output={u['output_tokens']} "
+        f"cache_read={u['cache_read_tokens']} cache_creation={u['cache_creation_tokens']}",
+        f"  estimated_input_peak={result.estimated_input_tokens_peak}",
+        f"estimated_cost_usd={result.estimated_cost_usd} "
+        f"(estimate only, pricing dated {PRICING_DATE}; not a billing-grade charge)",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI for the owner-triggered live smoke test. Makes PAID request(s) only with
+    ``--confirm-live``; prints the actual tool activity, receipt verification,
+    token usage and estimated cost."""
+    parser = argparse.ArgumentParser(
+        prog="python -m veylattice.agent",
+        description=(
+            "Owner-triggered live smoke test: investigate ONE synthetic case. A single "
+            "investigation may make several PAID Anthropic API requests (one per model "
+            "attempt), bounded by the execution limits. Runs only with --confirm-live."
+        ),
+    )
+    parser.add_argument("--case", required=True, help="one synthetic case id, e.g. IT-001")
+    parser.add_argument(
+        "--model", default=_DEFAULT_MODEL, help=f"model id (default {_DEFAULT_MODEL})"
+    )
+    parser.add_argument(
+        "--confirm-live",
+        action="store_true",
+        help="required: acknowledge this makes paid live Anthropic API request(s)",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.confirm_live:
+        print("Refusing to run: a live smoke test makes one or more PAID Anthropic API requests")
+        print("(one per model attempt, bounded by the execution limits).")
+        print("Re-run with --confirm-live to proceed, for example:")
+        print(f"  uv run python -m veylattice.agent --case {args.case} --confirm-live")
+        return 2
+
+    env = {**os.environ, **config.read_env_file()}
+    api_key = env.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        print("No ANTHROPIC_API_KEY found in the environment or application-local .env.")
+        print("Add it to .env (git-ignored) or the environment and retry.")
+        return 2
+
+    print(
+        f"Running live smoke test: case={args.case} model={args.model} "
+        f"(may make several paid requests, bounded by the execution limits)..."
+    )
+    result = run_live_smoke(args.case, api_key=api_key, model=args.model)
+    print(format_smoke_report(result))
+    return 0 if result.succeeded else 1
+
+
+if __name__ == "__main__":  # pragma: no cover - manual, owner-triggered entry point
+    raise SystemExit(main())
