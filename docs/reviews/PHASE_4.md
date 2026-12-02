@@ -102,16 +102,24 @@ primary keys, UNIQUE constraints, nullability, foreign keys or a schema version.
   it — so a **foreign** database carrying unrelated schema objects could be written to.
   `open_database` now initialises in place only a genuinely **empty** database
   (`_database_is_empty`: no user-created tables, indexes, triggers or views, ignoring
-  SQLite's `sqlite_%` internals), still initialises a fresh `:memory:` database,
-  verifies a legacy/current Veylattice database, and otherwise **rejects an unversioned
-  foreign database before any write** so its bytes are preserved exactly.
+  only SQLite's reserved `sqlite_` objects), still initialises a fresh `:memory:`
+  database, verifies a legacy/current Veylattice database, and otherwise **rejects an
+  unversioned foreign database before any write** so its bytes are preserved exactly.
+- *Residual follow-up (second re-review): reserved-name matching.* The emptiness check
+  first used `name NOT LIKE 'sqlite_%'`, where `_` is a LIKE wildcard, so legitimate
+  foreign objects named `sqliteX`/`sqlitebackup` were wrongly excluded (the database
+  looked empty). It now uses `name NOT GLOB 'sqlite_*'`, matching a **literal**
+  underscore, so only SQLite's genuinely reserved `sqlite_`-prefixed objects are
+  ignored and such foreign objects are correctly detected and rejected.
 
 **Regression tests:** fresh database stamped and re-accepted; unsupported version
 rejected; missing UNIQUE(run_id) rejected; missing foreign key rejected; verification
-happens before any write; and (residual) a foreign database with a sentinel row
-rejected and preserved, foreign non-table schema objects without our tables rejected,
-byte-for-byte preservation of a rejected database, and the fresh/empty-file/`:memory:`/
-supported-legacy controls.
+happens before any write; a foreign database with a sentinel row rejected and preserved;
+foreign non-table schema objects without our tables rejected; byte-for-byte preservation
+of a rejected database; non-reserved `sqliteX`-prefixed tables/indexes/views/triggers
+treated as foreign (rejected, byte-for-byte preserved) while reserved `sqlite_` objects
+(e.g. `sqlite_sequence`) still permit fresh initialisation; and the fresh/empty-file/
+`:memory:`/supported-legacy controls.
 
 ### P1-4 — Sensitive failure information
 **Defect.** Failure persistence wrote the raw failure/exception message into the audit
@@ -170,11 +178,13 @@ fresh and would initialise over it. The residual correction (genuinely-empty det
 described in the P1-3 entry above) was applied under owner authorisation, touching only
 `repository.py::open_database` plus a new `_database_is_empty` helper — the five
 resolved findings were not modified. **This residual correction awaits independent
-verification.**
+verification.** A second re-review additionally flagged that the emptiness check's
+`LIKE 'sqlite_%'` wildcard-matched legitimate `sqliteX`-prefixed foreign objects; this
+was corrected to `GLOB 'sqlite_*'` (literal underscore), also awaiting verification.
 
 ## Verification of the corrections (local)
 - `uv run ruff check .` — passed; `uv run ruff format --check .` — passed.
-- `uv run pytest` — **303 passed** (276 Phase 4 baseline + 21 review regressions + 6
+- `uv run pytest` — **305 passed** (276 Phase 4 baseline + 21 review regressions + 8
   residual-P1-3 regressions).
 - `uv lock --check` — unchanged; `git diff --check` — clean (benign Windows LF→CRLF
   notices only).

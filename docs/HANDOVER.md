@@ -139,10 +139,12 @@ Non-negotiables:
     `repository.py::open_database` (new `_database_is_empty`): only a genuinely empty
     database — or a fresh `:memory:` — is initialised in place; a legacy/current
     Veylattice database is verified; an unversioned foreign database is **rejected before
-    any write**, its bytes preserved. The five resolved findings were not modified. +6
-    regression tests. `uv run pytest` = **303 passed**; Ruff lint/format, `uv lock
-    --check` and `git diff --check` clean. **The residual P1-3 correction awaits
-    independent verification.**
+    any write**, its bytes preserved. A follow-up re-review flagged that the emptiness
+    check's `LIKE 'sqlite_%'` wildcard-matched legitimate `sqliteX` foreign objects;
+    corrected to `GLOB 'sqlite_*'` (literal underscore). The five resolved findings were
+    not modified. +8 regression tests. `uv run pytest` = **305 passed**; Ruff lint/
+    format, `uv lock --check` and `git diff --check` clean. **The residual P1-3
+    correction awaits independent verification.**
 - **Phases 5–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -531,7 +533,8 @@ into the agent's system prompt or runtime context.**
   verification); incompatible databases are rejected and never modified — a pre-existing
   runtime DB from before this change (unversioned but structurally identical) is still
   accepted. Only a **genuinely empty** database (no user-created tables, indexes,
-  triggers or views — or a fresh `:memory:`) is initialised in place; an unversioned
+  triggers or views, ignoring only SQLite's reserved `sqlite_` objects via `GLOB
+  'sqlite_*'` — or a fresh `:memory:`) is initialised in place; an unversioned
   **foreign** database that already holds unrelated schema objects is rejected before any
   write, its bytes preserved exactly (residual P1-3 correction). (7) The optional demo-DB
   reset (reopening a terminal request) is **not**

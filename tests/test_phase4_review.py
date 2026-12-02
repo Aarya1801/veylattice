@@ -432,6 +432,67 @@ def test_rejected_foreign_database_preserved_byte_for_byte(tmp_path) -> None:
     assert hashlib.sha256(db.read_bytes()).hexdigest() == digest_before
 
 
+def test_non_reserved_sqlitex_prefixed_objects_are_foreign(tmp_path) -> None:
+    # Objects whose names start with 'sqlite' but NOT the reserved literal
+    # 'sqlite_' prefix (e.g. 'sqlitex', 'sqlitebackup') are legitimate foreign
+    # objects. A LIKE 'sqlite_%' check would wrongly treat them as internal and
+    # the database as empty; GLOB 'sqlite_*' matches a literal underscore only.
+    db = tmp_path / "sqlitex.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        "CREATE TABLE sqlitex (id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO sqlitex (id, v) VALUES (1, 'sentinel');"
+        "CREATE INDEX sqlitexidx ON sqlitex(v);"
+        "CREATE VIEW sqlitexview AS SELECT v FROM sqlitex;"
+        "CREATE TRIGGER sqlitextrg AFTER INSERT ON sqlitex BEGIN SELECT 1; END;"
+    )
+    conn.commit()
+    conn.close()
+    digest_before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    with pytest.raises(IncompatibleDatabaseError, match="not a Veylattice"):
+        open_database(db)
+
+    # Not treated as empty: no Veylattice tables created, file unchanged, data intact.
+    assert _our_tables_present(db) == set()
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == digest_before
+    check = connect(db)
+    try:
+        assert check.execute("SELECT v FROM sqlitex WHERE id=1").fetchone()[0] == "sentinel"
+    finally:
+        check.close()
+
+
+def test_reserved_sqlite_underscore_objects_do_not_block_fresh_init(tmp_path) -> None:
+    # A database whose only objects are SQLite's own reserved 'sqlite_' names
+    # (here sqlite_sequence, created by an AUTOINCREMENT table that is then
+    # dropped) is still treated as empty and initialised. This confirms GLOB
+    # 'sqlite_*' continues to ignore genuinely reserved objects.
+    db = tmp_path / "reserved.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        "CREATE TABLE tmp (id INTEGER PRIMARY KEY AUTOINCREMENT);"  # creates sqlite_sequence
+        "DROP TABLE tmp;"
+    )
+    conn.commit()
+    remaining = {r[0] for r in conn.execute("SELECT name FROM sqlite_master").fetchall()}
+    conn.close()
+    assert "sqlite_sequence" in remaining  # a reserved object is present
+
+    opened = open_database(db)
+    try:
+        assert opened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert _our_tables_present(db) == {
+            "requests",
+            "investigations",
+            "audit_events",
+            "decisions",
+            "simulated_actions",
+        }
+    finally:
+        opened.close()
+
+
 def test_empty_file_database_is_initialised(tmp_path) -> None:
     # A genuinely empty (zero-byte) database file is initialised in place.
     db = tmp_path / "empty.db"

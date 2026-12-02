@@ -491,11 +491,16 @@ def _database_has_our_tables(conn: sqlite3.Connection) -> bool:
 
 def _database_is_empty(conn: sqlite3.Connection) -> bool:
     """True only if the database holds no user-created schema objects at all —
-    no tables, indexes, triggers or views — ignoring SQLite's own internal
-    objects (``sqlite_%``, including auto-indexes). A genuinely empty database is
-    the only one safe to initialise in place."""
+    no tables, indexes, triggers or views — ignoring SQLite's own reserved
+    objects (the literal ``sqlite_`` prefix, including auto-indexes). A genuinely
+    empty database is the only one safe to initialise in place.
+
+    ``GLOB 'sqlite_*'`` matches a *literal* underscore, so only SQLite's reserved
+    names are excluded; ``LIKE 'sqlite_%'`` would treat ``_`` as a wildcard and
+    wrongly exclude legitimate foreign objects such as ``sqliteX``/``sqlitebackup``.
+    """
     row = conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        "SELECT COUNT(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
     ).fetchone()
     return row[0] == 0
 
