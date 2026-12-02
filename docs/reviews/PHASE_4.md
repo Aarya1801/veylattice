@@ -192,9 +192,16 @@ was corrected to `GLOB 'sqlite_*'` (literal underscore), also awaiting verificat
   at-most-one-execution preserved; no new dependencies, no frozen-spec/fixture/oracle
   change, no live/paid call, no credentials read.
 
+## Final independent review (`41f1df4`) — PASS (ACCEPTED)
+The final independent review at `41f1df4` returned **PASS**: **all six findings
+independently resolved** (P1-1, P1-2, P1-3 incl. both residual corrections, P1-4, P2-1,
+P2-2), **305 tests passed** (15.32s), and all reported quality gates passed. **The
+Phase 4 approval, audit and persistence layer is formally accepted.**
+
 ## Status
-- **Five findings (P1-1, P1-2, P1-4, P2-1, P2-2): independently resolved** at the
-  re-review of `c76cb67`.
-- **One residual correction (P1-3 genuinely-empty detection): applied, awaiting
-  independent verification.**
-Corrections applied under owner authorisation (Phase 4 only).
+- **All six findings (P1-1, P1-2, P1-3, P1-4, P2-1, P2-2): independently resolved.**
+- **Phase 4: ACCEPTED (complete)** at `41f1df4`.
+- The documented prototype limitations stand (local-first SQLite audit is not
+  tamper-proof; lease-based recovery; the digest is tamper evidence not a security
+  boundary; deterministic rather than live-thread concurrency tests). See
+  `docs/HANDOVER.md` §7.

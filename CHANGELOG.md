@@ -1,5 +1,16 @@
 # Changelog
 ## Unreleased
+### Phase 4 — Independent review ACCEPTED (PASS)
+The final independent review at `41f1df4` returned **PASS**: **all six findings
+independently resolved** (four P1, two P2, including both residual P1-3 corrections),
+**305 tests passed** (15.32s), and all reported quality gates passed. **The Phase 4
+approval, audit and persistence layer is formally accepted and complete.** No source
+changes in this entry (documentation only: `docs/reviews/PHASE_4.md`,
+`docs/HANDOVER.md`, this changelog). The documented prototype limitations stand (local
+SQLite audit is not tamper-proof; lease-based recovery; the receipt digest is tamper
+evidence, not a security boundary). **Phase 5 (UI) is ready to begin on owner
+authorisation.** No live/paid API call has been made.
+
 ### Phase 4 — Residual review correction (Codex re-review of c76cb67)
 The independent re-review of `c76cb67` confirmed **five of six findings fully resolved**
 (P1-1, P1-2, P1-4, P2-1, P2-2) with 297 tests passing, and required **one residual

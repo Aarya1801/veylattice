@@ -104,8 +104,10 @@ Non-negotiables:
   `AnthropicTransport` request/usage mapping and `thinking` disable remain unexercised
   against a real endpoint until then). The live evaluation batch preflight/caps (8
   cases, 10 attempts/case) belong to the Phase 6 evaluation runner.
-- **Phase 4 (approval and audit) — COMMITTED (`2b07583`); independent review
-  corrections applied (not committed).** The persistence layer, request state machine,
+- **Phase 4 (approval and audit) — FORMALLY ACCEPTED (complete).** Final independent
+  review at `41f1df4` returned **PASS**: all six findings independently resolved, **305
+  tests passed**, all quality gates passed. Baseline committed at `2b07583`; corrections
+  at `c76cb67`, `beab1d0` and `41f1df4`. The persistence layer, request state machine,
   investigation lifecycle (success/failure/controlled retry), human approval and
   rejection with authoritative receipt re-verification, permitted simulated-action
   recording, atomic decision+action+audit persistence, duplicate/concurrent prevention,
@@ -141,11 +143,19 @@ Non-negotiables:
     Veylattice database is verified; an unversioned foreign database is **rejected before
     any write**, its bytes preserved. A follow-up re-review flagged that the emptiness
     check's `LIKE 'sqlite_%'` wildcard-matched legitimate `sqliteX` foreign objects;
-    corrected to `GLOB 'sqlite_*'` (literal underscore). The five resolved findings were
-    not modified. +8 regression tests. `uv run pytest` = **305 passed**; Ruff lint/
-    format, `uv lock --check` and `git diff --check` clean. **The residual P1-3
-    correction awaits independent verification.**
-- **Phases 5–7: not implemented.**
+    corrected to `GLOB 'sqlite_*'` (literal underscore) in `41f1df4`. The five resolved
+    findings were not modified. +8 regression tests.
+  - **Final independent review of `41f1df4` — PASS (ACCEPTED).** All six findings
+    independently resolved (P1-1, P1-2, P1-3, P1-4, P2-1, P2-2); **305 tests passed**
+    (15.32s); all reported quality gates passed. **Phase 4 is formally accepted and
+    complete.** See `docs/reviews/PHASE_4.md`.
+- **Phase 5 (UI) — READY to begin on owner authorisation.** Native Streamlit sidebar
+  and Requests/Audit/Evaluation views; compact white/neutral v2 design; overview/
+  evidence/execution tabs, receipt and review controls; show actual state, mode and
+  metrics (see `docs/DEVELOPMENT_PLAN.md` item 5). The UI calls **only**
+  `InvestigationService` (never the DB/agent/policies directly); `app.py` is still the
+  Phase-1 placeholder.
+- **Phases 6–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
 Flat package `veylattice/` (editable install); fixtures in `data/`; entry `app.py`
