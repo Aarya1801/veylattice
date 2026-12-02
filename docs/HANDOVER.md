@@ -129,9 +129,20 @@ Non-negotiables:
     text); **P2-1** decision-aware `final_receipt` projection without mutating the stored
     receipt; **P2-2** UNIQUE/busy races translated to stable domain errors without
     concealing unrelated integrity failures. +21 regression tests in
-    `tests/test_phase4_review.py`. `uv run pytest` = **297 passed**; Ruff lint/format,
-    `uv lock --check` and `git diff --check` clean. See `docs/reviews/PHASE_4.md`.
-    **Independent verification of the corrections remains pending.**
+    `tests/test_phase4_review.py`. The corrections commit is `c76cb67`. See
+    `docs/reviews/PHASE_4.md`.
+  - **Re-review of `c76cb67` — FIVE OF SIX RESOLVED; one residual correction applied
+    (not committed).** The re-review confirmed **P1-1, P1-2, P1-4, P2-1 and P2-2 fully
+    resolved** (297 tests passed) and found a single residual **P1-3** defect:
+    `open_database` treated a `user_version`-0 database holding unrelated schema objects
+    (none of ours) as "fresh" and would initialise over a foreign database. Corrected in
+    `repository.py::open_database` (new `_database_is_empty`): only a genuinely empty
+    database — or a fresh `:memory:` — is initialised in place; a legacy/current
+    Veylattice database is verified; an unversioned foreign database is **rejected before
+    any write**, its bytes preserved. The five resolved findings were not modified. +6
+    regression tests. `uv run pytest` = **303 passed**; Ruff lint/format, `uv lock
+    --check` and `git diff --check` clean. **The residual P1-3 correction awaits
+    independent verification.**
 - **Phases 5–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -316,9 +327,10 @@ Phase 3C API-integration readiness (same module; no live call yet):
 user_version`), `IncompatibleDatabaseError` and `verify_schema` (PRAGMA-based structural
 verification — required columns + NOT NULL, primary key, UNIQUE constraints, foreign-key
 definitions, `foreign_key_check`, and a supported `user_version`); `open_database` now
-**verifies an existing DB before any schema write** and only creates+stamps a genuinely
-fresh one, failing safely (closes and raises) on a mismatched DB and never migrating or
-deleting it; `transaction(conn)` (commit-on-success / rollback-on-exception; deferred
+**verifies an existing DB before any schema write** and creates+stamps only a genuinely
+**empty** one (`_database_is_empty` — no user tables/indexes/triggers/views, or a fresh
+`:memory:`), rejecting an unversioned **foreign** DB before any write; it fails safely
+(closes and raises) on a mismatched or foreign DB and never migrates or deletes it; `transaction(conn)` (commit-on-success / rollback-on-exception; deferred
 SQLite locking); investigation-status constants
 (`INVESTIGATION_{RUNNING,SUCCEEDED,FAILED,ABANDONED}`); row helpers `get_request_row`,
 `set_request_state`, `insert_investigation`, `get_investigation`,
@@ -518,7 +530,11 @@ into the agent's system prompt or runtime context.**
   user_version` (`SCHEMA_VERSION` = 1; legacy version 0 accepted after full structural
   verification); incompatible databases are rejected and never modified — a pre-existing
   runtime DB from before this change (unversioned but structurally identical) is still
-  accepted. (7) The optional demo-DB reset (reopening a terminal request) is **not**
+  accepted. Only a **genuinely empty** database (no user-created tables, indexes,
+  triggers or views — or a fresh `:memory:`) is initialised in place; an unversioned
+  **foreign** database that already holds unrelated schema objects is rejected before any
+  write, its bytes preserved exactly (residual P1-3 correction). (7) The optional demo-DB
+  reset (reopening a terminal request) is **not**
   implemented — out of the authorised Phase 4 scope; nothing silently deletes data.
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;

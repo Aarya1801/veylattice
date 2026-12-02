@@ -97,11 +97,21 @@ primary keys, UNIQUE constraints, nullability, foreign keys or a schema version.
   (`index_list`/`index_info`) and required foreign-key definitions
   (`foreign_key_list`), plus `foreign_key_check`. An incompatible database is rejected
   and **never** modified, reset, repaired or deleted.
+- *Residual (re-review): genuinely-empty detection.* The first correction treated a
+  `user_version`-0 database with no Veylattice tables as "fresh" and initialised over
+  it — so a **foreign** database carrying unrelated schema objects could be written to.
+  `open_database` now initialises in place only a genuinely **empty** database
+  (`_database_is_empty`: no user-created tables, indexes, triggers or views, ignoring
+  SQLite's `sqlite_%` internals), still initialises a fresh `:memory:` database,
+  verifies a legacy/current Veylattice database, and otherwise **rejects an unversioned
+  foreign database before any write** so its bytes are preserved exactly.
 
 **Regression tests:** fresh database stamped and re-accepted; unsupported version
 rejected; missing UNIQUE(run_id) rejected; missing foreign key rejected; verification
-happens before any write (the other tables are not created and original data is
-intact).
+happens before any write; and (residual) a foreign database with a sentinel row
+rejected and preserved, foreign non-table schema objects without our tables rejected,
+byte-for-byte preservation of a rejected database, and the fresh/empty-file/`:memory:`/
+supported-legacy controls.
 
 ### P1-4 — Sensitive failure information
 **Defect.** Failure persistence wrote the raw failure/exception message into the audit
@@ -151,9 +161,21 @@ surfaces as `ConcurrencyError` with nothing persisted and a clean retry afterwar
 unrelated FOREIGN KEY integrity error is **not** disguised; a sequential
 approval→rejection race yields exactly one decision and one action.
 
+## Re-review (corrections commit `c76cb67`)
+The independent re-review ran the full quality gates (**297 tests passed**) and found
+**five of the six findings fully resolved** (P1-1, P1-2, P1-4, P2-1, P2-2). A single
+**residual P1-3** defect remained: `open_database`'s fresh-database detection treated a
+`user_version`-0 database containing unrelated schema objects (but none of ours) as
+fresh and would initialise over it. The residual correction (genuinely-empty detection,
+described in the P1-3 entry above) was applied under owner authorisation, touching only
+`repository.py::open_database` plus a new `_database_is_empty` helper — the five
+resolved findings were not modified. **This residual correction awaits independent
+verification.**
+
 ## Verification of the corrections (local)
 - `uv run ruff check .` — passed; `uv run ruff format --check .` — passed.
-- `uv run pytest` — **297 passed** (276 prior + 21 review regressions).
+- `uv run pytest` — **303 passed** (276 Phase 4 baseline + 21 review regressions + 6
+  residual-P1-3 regressions).
 - `uv lock --check` — unchanged; `git diff --check` — clean (benign Windows LF→CRLF
   notices only).
 - All eight canonical investigations and approvals preserved; transaction rollback and
@@ -161,5 +183,8 @@ approval→rejection race yields exactly one decision and one action.
   change, no live/paid call, no credentials read.
 
 ## Status
-Corrections applied under owner authorisation (Phase 4 only). **Independent
-verification remains pending.**
+- **Five findings (P1-1, P1-2, P1-4, P2-1, P2-2): independently resolved** at the
+  re-review of `c76cb67`.
+- **One residual correction (P1-3 genuinely-empty detection): applied, awaiting
+  independent verification.**
+Corrections applied under owner authorisation (Phase 4 only).

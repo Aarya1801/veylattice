@@ -489,17 +489,31 @@ def _database_has_our_tables(conn: sqlite3.Connection) -> bool:
     return len(rows) > 0
 
 
+def _database_is_empty(conn: sqlite3.Connection) -> bool:
+    """True only if the database holds no user-created schema objects at all —
+    no tables, indexes, triggers or views — ignoring SQLite's own internal
+    objects (``sqlite_%``, including auto-indexes). A genuinely empty database is
+    the only one safe to initialise in place."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+    ).fetchone()
+    return row[0] == 0
+
+
 def open_database(db_path: Path | str) -> sqlite3.Connection:
     """Open a runtime database, verifying an existing one *before* writing to it.
 
-    Fresh (no application tables, ``user_version`` 0) databases are created and
-    stamped with :data:`SCHEMA_VERSION`. An existing database is **verified
+    Only a **genuinely empty** database (no user-created tables, indexes,
+    triggers or views — including a fresh ``:memory:`` database) is initialised
+    and stamped with :data:`SCHEMA_VERSION`. An existing database — one that holds
+    any of our tables, or carries a non-zero ``user_version`` — is **verified
     before any schema-writing operation** (:func:`verify_schema`): required
     tables, columns, primary keys, NOT NULL, UNIQUE constraints and foreign-key
     definitions are checked via PRAGMAs, and the stamped ``user_version`` must be
-    supported. An incompatible database is rejected with
-    :class:`IncompatibleDatabaseError` and is **never** modified, reset, repaired
-    or deleted.
+    supported. A database that already contains unrelated schema objects but none
+    of ours (a foreign database) is **rejected before any write**. An incompatible
+    or foreign database is rejected with :class:`IncompatibleDatabaseError` and is
+    **never** modified, reset, repaired or deleted.
     """
     path = Path(db_path)
     if path.parent and str(path) != ":memory:":
@@ -508,11 +522,20 @@ def open_database(db_path: Path | str) -> sqlite3.Connection:
     try:
         user_version = conn.execute("PRAGMA user_version").fetchone()[0]
         if _database_has_our_tables(conn) or user_version != 0:
-            # Pre-existing database: verify compatibility BEFORE any write.
+            # Pre-existing Veylattice (legacy/current) or versioned database:
+            # verify compatibility BEFORE any write; reject if incompatible.
             verify_schema(conn)
-        else:
-            # Fresh database: create the schema and stamp the version.
+        elif _database_is_empty(conn):
+            # Genuinely empty database: create the schema and stamp the version.
             initialise_schema(conn)
+        else:
+            # Unversioned database that already holds unrelated schema objects but
+            # none of ours: a foreign database. Reject it WITHOUT any write so its
+            # bytes are preserved exactly.
+            raise IncompatibleDatabaseError(
+                "database contains unrelated schema objects and is not a Veylattice "
+                "database; refusing to initialise over it"
+            )
     except IncompatibleDatabaseError:
         conn.close()
         raise

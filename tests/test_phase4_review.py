@@ -20,6 +20,7 @@ No live model is used. Investigator doubles are imported from ``test_service``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -357,6 +358,118 @@ def test_verify_happens_before_any_write(tmp_path) -> None:
         )
     finally:
         check.close()
+
+
+# -- residual P1-3: a version-0 foreign database must not be treated as fresh -- #
+
+
+def _our_tables_present(path) -> set[str]:
+    check = connect(path)
+    try:
+        return {
+            r["name"]
+            for r in check.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('requests','investigations','audit_events','decisions','simulated_actions')"
+            ).fetchall()
+        }
+    finally:
+        check.close()
+
+
+def test_foreign_database_with_sentinel_row_rejected_and_preserved(tmp_path) -> None:
+    # A user-version-0 database holding an UNRELATED table with a sentinel row and
+    # none of our tables must be rejected — not treated as fresh and overwritten.
+    db = tmp_path / "foreign.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO customers (id, name) VALUES (1, 'sentinel')")
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+
+    with pytest.raises(IncompatibleDatabaseError, match="not a Veylattice"):
+        open_database(db)
+
+    # No Veylattice tables were created, and the file is byte-for-byte unchanged.
+    assert _our_tables_present(db) == set()
+    assert db.read_bytes() == before
+    check = connect(db)
+    try:
+        assert check.execute("SELECT name FROM customers WHERE id=1").fetchone()[0] == "sentinel"
+    finally:
+        check.close()
+
+
+def test_foreign_schema_objects_without_our_tables_rejected(tmp_path) -> None:
+    # Foreign schema objects (a table, an index, a view) but no Veylattice tables.
+    db = tmp_path / "foreign_objects.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        "CREATE TABLE widgets (x INTEGER);"
+        "CREATE INDEX idx_widgets ON widgets(x);"
+        "CREATE VIEW widgets_view AS SELECT x FROM widgets;"
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(IncompatibleDatabaseError, match="not a Veylattice"):
+        open_database(db)
+    assert _our_tables_present(db) == set()
+
+
+def test_rejected_foreign_database_preserved_byte_for_byte(tmp_path) -> None:
+    db = tmp_path / "preserve.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript("CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (42);")
+    conn.commit()
+    conn.close()
+    digest_before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    with pytest.raises(IncompatibleDatabaseError):
+        open_database(db)
+
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == digest_before
+
+
+def test_empty_file_database_is_initialised(tmp_path) -> None:
+    # A genuinely empty (zero-byte) database file is initialised in place.
+    db = tmp_path / "empty.db"
+    db.touch()
+    assert db.stat().st_size == 0
+    conn = open_database(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert _our_tables_present(db) == set(
+            ["requests", "investigations", "audit_events", "decisions", "simulated_actions"]
+        )
+    finally:
+        conn.close()
+
+
+def test_memory_database_is_initialised_and_verifies() -> None:
+    conn = open_database(":memory:")
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        # An already-initialised connection verifies cleanly.
+        from veylattice.repository import verify_schema
+
+        verify_schema(conn)
+    finally:
+        conn.close()
+
+
+def test_supported_legacy_version_zero_schema_accepted(tmp_path) -> None:
+    # A complete, correct Veylattice schema stamped with the legacy user_version 0
+    # is accepted after structural verification (and not rejected as foreign).
+    db = tmp_path / "legacy_ok.db"
+    _write_schema(db, SCHEMA, user_version=0)
+    assert _our_tables_present(db)  # our tables are present
+    conn = open_database(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0  # not modified
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------- #

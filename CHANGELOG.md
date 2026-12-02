@@ -1,5 +1,27 @@
 # Changelog
 ## Unreleased
+### Phase 4 — Residual review correction (Codex re-review of c76cb67)
+The independent re-review of `c76cb67` confirmed **five of six findings fully resolved**
+(P1-1, P1-2, P1-4, P2-1, P2-2) with 297 tests passing, and required **one residual
+correction** (now applied, awaiting independent verification). Scope limited to the
+single defect; the five resolved findings were not modified; no new dependencies, no
+frozen-doc/fixture/oracle changes, no live/paid call.
+- **P1-3 residual (`veylattice/repository.py`):** `open_database` previously treated a
+  `user_version`-0 database with none of our tables as "fresh" and would initialise over
+  it — so a **foreign** database holding unrelated schema objects could be written to.
+  It now initialises in place only a **genuinely empty** database (new
+  `_database_is_empty`: no user-created tables, indexes, triggers or views, ignoring
+  SQLite's `sqlite_%` internals), still initialises a fresh `:memory:` database, verifies
+  a legacy/current Veylattice database, and otherwise **rejects an unversioned foreign
+  database before any write**, preserving its bytes exactly.
+- **Tests (+6):** `tests/test_phase4_review.py` — a foreign database with a sentinel row
+  rejected and preserved; foreign non-table schema objects (index/view) without our
+  tables rejected; byte-for-byte preservation of a rejected database; and fresh
+  empty-file, `:memory:`, and supported-legacy (`user_version` 0) controls.
+- Verification: `uv run ruff check .` and `uv run ruff format --check .` pass; `uv run
+  pytest` = **303 passed** (297 prior + 6); `uv lock --check` unchanged; `git diff
+  --check` clean. **Stopped at the Phase 4 review gate; not committed.**
+
 ### Phase 4 — Independent review corrections (Codex)
 Corrections for six findings (four P1, two P2) from the independent Codex review of
 `dbbfd06..2b07583` (see `docs/reviews/PHASE_4.md`). Codex confirmed 276 passing tests,
