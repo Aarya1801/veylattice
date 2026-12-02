@@ -1,5 +1,66 @@
 # Changelog
 ## Unreleased
+### Phase 4 — Approval and audit (IMPLEMENTED; awaiting review gate)
+The persistence, state machine, human-decision and audit layer. Implements only the
+authorised Phase 4 requirements; no UI (Phase 5), no evaluation runner (Phase 6), no
+new dependencies, no external actions and no live/paid API call. The existing SQLite
+schema and the accepted Phase 3 `Investigator` are integrated unchanged — `models.py`,
+`policies.py`, `agent.py` and `tools.py` are **not modified**. Frozen planning docs,
+fixtures and the oracle are unchanged; no credentials were read.
+
+- **Persistence foundations (`veylattice/repository.py`, +~200).** Fail-safe schema
+  compatibility check (`verify_schema`, `IncompatibleDatabaseError`; wired into
+  `open_database`, which now closes and raises on a mismatched pre-existing database
+  rather than operating on or deleting it); a `transaction()` context manager
+  (commit-on-success / rollback-on-exception) for atomic multi-row writes; and *dumb*
+  row primitives for the `requests`/`investigations` tables
+  (`get_request_row`, `set_request_state`, `insert_investigation`,
+  `finish_investigation`, `get_investigation`, `running_investigations`,
+  `current_run`) plus the investigation-status vocabulary constants. These primitives
+  carry no business policy.
+- **Append-only audit (`veylattice/audit.py`).** `record_event`/`read_events` over the
+  `audit_events` table (insert-only; read ordered by append id and filterable by
+  case/run), the `AuditEvent` row type, and the event-type vocabulary. Structured
+  detail is stored as compact JSON controlled by the app — never model prose used as
+  instructions.
+- **Approval / rejection (`veylattice/approvals.py`).** `approve`/`reject` services
+  with: authoritative re-verification of the **persisted** receipt before every
+  approval (`verify_persisted_receipt` → `policies.verify_receipt`, with typed
+  evidence rebuilt from the authoritative snapshot + the receipt's own retrieval
+  ledger via `reconstruct_evidence`; the stored `verification_status` is never
+  trusted); recording of the **canonical** simulated action only (the deterministic
+  allowed outcome from trusted code, with a simulated payload and no external effect);
+  atomic decision + action + audit + state change in one transaction; and duplicate/
+  concurrent prevention (an `AWAITING_REVIEW` + current-run precondition, plus the
+  `UNIQUE(run_id)` constraints on `decisions` and `simulated_actions` as the hard DB
+  backstop). Rejection records a decision and an audit event only — never an action.
+- **Orchestration + state machine (`veylattice/service.py`).** `InvestigationService`
+  (the sole entry the UI will call) seeds requests idempotently, recovers abandoned
+  runs on startup (any `running` investigation → `abandoned`, its request → `FAILED`),
+  enforces the legal request state machine (`NEW→INVESTIGATING`,
+  `INVESTIGATING→AWAITING_REVIEW|FAILED`, `AWAITING_REVIEW→RESOLVED|REJECTED`,
+  `FAILED→INVESTIGATING` retry; `RESOLVED`/`REJECTED` terminal) and the
+  one-investigation-at-a-time rule, runs one bounded investigation via the injected
+  `Investigator` with **no DB lock held during the model loop**, and persists the
+  honest outcome atomically (success → `AWAITING_REVIEW` + verified receipt; any
+  failure, including an unexpected investigator exception, → `FAILED` with the typed
+  reason, so a run is never left dangling as `running`).
+- **Tests (+24).** `tests/test_service.py` (11): success/failure transitions, retry
+  with a new run, invalid-state rejection, one-at-a-time guard, restart recovery,
+  unexpected-error recording, persistence across reopening, and incompatible-database
+  fail-safe (data preserved). `tests/test_approvals.py` (13): approve records
+  decision+action+audit and resolves; reject records a decision+event only; state/
+  stale-run/duplicate/pre-existing-decision guards; the `UNIQUE(run_id)` DB backstop;
+  tampered-outcome and tampered-fixture-hash receipts refused; transaction rollback
+  leaves no partial decision; all eight cases approve with the canonical action; and a
+  **genuine end-to-end** run of the real `Investigator` (offline scripted transport) →
+  approve → simulated action.
+- Verification: `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`
+  pass; `uv run pytest` = **276 passed** (252 prior + 24); `git diff --check` clean
+  (only benign LF→CRLF notices on Windows). No live/paid API call; no secret access or
+  logging; no external mutations. **Stopped at the Phase 4 review gate; not committed
+  (awaiting owner approval).**
+
 ### Phase 3 — Independent offline review ACCEPTED (PASS)
 The independent reviewer re-verified the corrections at `e540080` and returned
 **PASS FOR LIVE VERIFICATION**: all eight findings independently resolved (four P1,

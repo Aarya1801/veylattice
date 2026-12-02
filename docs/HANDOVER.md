@@ -104,7 +104,24 @@ Non-negotiables:
   `AnthropicTransport` request/usage mapping and `thinking` disable remain unexercised
   against a real endpoint until then). The live evaluation batch preflight/caps (8
   cases, 10 attempts/case) belong to the Phase 6 evaluation runner.
-- **Phases 4–7: not implemented.**
+- **Phase 4 (approval and audit) — IMPLEMENTED (not yet reviewed, not committed).**
+  The persistence layer, request state machine, investigation lifecycle (success/
+  failure/controlled retry), human approval and rejection with authoritative receipt
+  re-verification, permitted simulated-action recording, atomic decision+action+audit
+  persistence, duplicate/concurrent prevention, append-only audit history, restart
+  recovery of abandoned runs, and fail-safe schema compatibility. Delivered in the
+  previously-stub modules `veylattice/service.py` (`InvestigationService`, the legal
+  state machine), `veylattice/approvals.py` (`approve`/`reject`, re-verification,
+  simulated action) and `veylattice/audit.py` (append-only events), plus persistence
+  foundations added to `veylattice/repository.py` (`verify_schema`, `transaction`,
+  row primitives). The accepted Phase 3 `Investigator` is integrated **unchanged**;
+  `models.py`, `policies.py`, `agent.py` and `tools.py` are not modified. New tests:
+  `tests/test_service.py` (+11) and `tests/test_approvals.py` (+13, incl. a genuine
+  end-to-end run of the real `Investigator` via an offline scripted transport). `uv run
+  pytest` = **276 passed**; Ruff lint/format, `uv lock --check` and `git diff --check`
+  all clean. **Offline only: no live API call, no UI. Stopped at the Phase 4 review
+  gate; not committed (awaiting owner approval).**
+- **Phases 5–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
 Flat package `veylattice/` (editable install); fixtures in `data/`; entry `app.py`
@@ -283,10 +300,62 @@ Phase 3C API-integration readiness (same module; no live call yet):
   by the execution limits); it refuses without `--confirm-live` and makes no request,
   and it never reads the oracle or batches *cases*.
 
-Interaction: UI → service (Phase 4) → `Investigator`/`ToolSession` → repository
-(scoped reads) and policies (pure). The model reaches data only through the five
-tools via `ToolSession`, never through `FixtureRepository` directly, and the
-`FixtureRepository` doubles as the authoritative snapshot for receipt building.
+**`veylattice/repository.py` (Phase 4 additions)** — SQLite persistence foundations
+(dumb primitives; no business policy): `IncompatibleDatabaseError` and `verify_schema`
+(required tables/columns present + no FK violations; `open_database` now verifies and
+fails safely — closes and raises — on a mismatched pre-existing DB, never migrating or
+deleting it); `transaction(conn)` (commit-on-success / rollback-on-exception; deferred
+SQLite locking — duplicate safety rests on UNIQUE constraints + explicit state checks,
+not lock ordering); investigation-status constants
+(`INVESTIGATION_{RUNNING,SUCCEEDED,FAILED,ABANDONED}`); and row helpers
+`get_request_row`, `set_request_state`, `insert_investigation`, `finish_investigation`,
+`get_investigation`, `running_investigations`, `current_run` (latest **succeeded** run
+for a request — unambiguous, since a request has at most one succeeded run).
+
+**`veylattice/audit.py` (Phase 4)** — append-only audit. Event-type constants
+(`EVENT_INVESTIGATION_{STARTED,SUCCEEDED,FAILED,ABANDONED}`,
+`EVENT_DECISION_{APPROVED,REJECTED}`, `EVENT_ACTION_SIMULATED`), the `AuditEvent` row
+type (`.detail_data()` parses the structured JSON), `record_event(...)` (insert-only;
+structured app-controlled JSON detail, not model prose; does not commit) and
+`read_events(request_id=None, run_id=None)` (ordered by append id). Nothing updates or
+deletes an event.
+
+**`veylattice/approvals.py` (Phase 4)** — human approval/rejection. Decision/action
+row primitives for `decisions`/`simulated_actions`; `reconstruct_evidence` (rebuilds
+typed `FinanceEvidence`/`ItEvidence` from the authoritative snapshot + the receipt's own
+observed retrieval ledger); `verify_persisted_receipt` (authoritative re-verification
+via `policies.verify_receipt`; the stored `verification_status` is never trusted, and
+proposed action must equal the recomputed allowed outcome); `approve(...)` (atomic
+decision + canonical simulated action + two audit events + `→RESOLVED`); `reject(...)`
+(decision + audit event only, `→REJECTED`, **no action**); typed errors
+`InvalidDecisionState`, `StaleRunError`, `AlreadyDecidedError`, `ReceiptVerificationError`.
+The recorded action type is the **deterministic allowed outcome** (trusted code), with a
+simulated payload and no external effect; `ACTION_DESCRIPTIONS` are annotations only.
+Duplicate/concurrent attempts are blocked by the `AWAITING_REVIEW`+current-run
+precondition and backstopped by `UNIQUE(run_id)` on both tables.
+
+**`veylattice/service.py` (Phase 4)** — `InvestigationService`, the sole entry the UI
+(Phase 5) will call. Holds the connection, the repository (snapshot) and an injected
+`Investigator`. On construction: `verify_schema`, idempotent `seed_requests`, and
+`recover()` (any `running` investigation → `abandoned`, its request → `FAILED`).
+`LEGAL_TRANSITIONS`/`is_legal_transition` encode the state machine
+(`NEW→INVESTIGATING`; `INVESTIGATING→AWAITING_REVIEW|FAILED`;
+`AWAITING_REVIEW→RESOLVED|REJECTED`; `FAILED→INVESTIGATING` retry; `RESOLVED`/`REJECTED`
+terminal). `start_investigation(request_id)` opens the run atomically (state guard +
+one-at-a-time guard), runs the model loop with **no DB lock held**, and persists the
+honest outcome atomically (success → `AWAITING_REVIEW` + the verified receipt JSON;
+any failure, including an unexpected investigator exception, → `FAILED` with the typed
+reason). Read accessors: `request_state`, `get_receipt`, `audit_trail`, `decision_for`.
+`approve`/`reject` delegate to `approvals`. Errors: `ServiceError`,
+`InvalidStateTransition`, `InvestigationInProgressError`.
+
+Interaction: UI (Phase 5) → `InvestigationService` → `Investigator`/`ToolSession` →
+repository (scoped reads) and policies (pure); human decisions → `approvals` →
+`policies.verify_receipt` + atomic persistence. The model reaches data only through the
+five tools via `ToolSession`, never through `FixtureRepository` directly, and the
+`FixtureRepository` doubles as the authoritative snapshot for receipt building and for
+approval-time re-verification. The agent never receives the DB connection, credentials
+or the oracle.
 
 ## 5. Important implementation decisions
 - **Trusted structured case inputs vs untrusted text.** `BusinessRequest.request_text`
@@ -386,12 +455,30 @@ into the agent's system prompt or runtime context.**
   **Phase 3 final acceptance remains pending live verification** (owner-authorised paid
   smoke test). See `docs/reviews/PHASE_3.md`. A further independent review is also
   planned for Phase 6 (see §10).
+- **Phase 4 (approval and audit) is implemented** (not yet independently reviewed; not
+  committed): persistence/state machine, investigation lifecycle + controlled retry,
+  human approval/rejection, authoritative receipt re-verification before approval,
+  permitted simulated-action recording, atomic decision+action+audit persistence,
+  duplicate/concurrent prevention, append-only audit, restart recovery and fail-safe
+  schema compatibility. 276 offline tests.
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these
-  belong to the Phase 6 evaluation runner, not the per-case loop); approval service,
-  state machine, atomic decision/action recording, restart recovery (Phase 4); UI
-  (Phase 5); live evaluation (Phase 6); release assets (Phase 7).
+  belong to the Phase 6 evaluation runner, not the per-case loop); UI (Phase 5); live
+  evaluation (Phase 6); release assets (Phase 7).
+- **Phase 4 limitations / notes.** (1) `transaction()` uses deferred SQLite locking;
+  duplicate/concurrent safety rests on the `AWAITING_REVIEW`+current-run precondition
+  and the `UNIQUE(run_id)` constraints, not on lock ordering (adequate for the
+  single-user local app; a server deployment would use a durable queue + row locking).
+  (2) Recovery marks an interrupted run `abandoned` (distinct from a genuine `failed`
+  investigation) and returns its request to `FAILED` so it is retryable; the audit event
+  distinguishes the two. (3) Approval-time typed evidence is **reconstructed** from the
+  authoritative snapshot paired with the receipt's own observed retrieval ledger, so no
+  separate typed-evidence blob is persisted and the Phase 3 `Investigator`/`agent.py`
+  did not need changing; any fixture/policy drift is caught by the content-hash checks
+  inside `verify_receipt`. (4) The optional demo-DB reset (reopening a terminal request)
+  is **not** implemented — it is out of the authorised Phase 4 scope and nothing silently
+  deletes stored data.
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;
   revisit before any packaged distribution in Phase 7).

@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -59,6 +60,16 @@ class UnknownRequestError(RepositoryError):
 
 class DataIntegrityError(RepositoryError):
     """Raised when the fixtures are internally inconsistent (e.g. duplicate IDs)."""
+
+
+class IncompatibleDatabaseError(RepositoryError):
+    """Raised when an existing database's schema is not compatible with this app.
+
+    The schema is created with ``CREATE TABLE IF NOT EXISTS``, so an existing
+    database file with an older or foreign layout is *not* silently migrated or
+    rewritten. Rather than risk corrupting or deleting stored data, the app fails
+    safely with this error so the operator can resolve the mismatch deliberately.
+    """
 
 
 def _utc_now() -> str:
@@ -453,17 +464,33 @@ def initialise_schema(conn: sqlite3.Connection) -> None:
 
 
 def open_database(db_path: Path | str) -> sqlite3.Connection:
-    """Open (creating parent directories for file databases) and ensure schema."""
+    """Open (creating parent directories for file databases), ensure schema, and
+    verify compatibility.
+
+    Opening an existing database whose schema does not provide the required
+    tables and columns raises :class:`IncompatibleDatabaseError` instead of
+    silently operating on (or overwriting) it. Nothing stored is ever deleted.
+    """
     path = Path(db_path)
     if path.parent and str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(path)
     initialise_schema(conn)
+    try:
+        verify_schema(conn)
+    except IncompatibleDatabaseError:
+        conn.close()
+        raise
     return conn
 
 
 def seed_requests(conn: sqlite3.Connection, requests: Iterable[BusinessRequest]) -> int:
-    """Insert request rows idempotently. Returns the number of rows inserted."""
+    """Insert request rows idempotently. Returns the number of rows inserted.
+
+    ``INSERT OR IGNORE`` never overwrites an existing row, so re-seeding a
+    database that already holds progressed request state preserves that state
+    (persistence across reopening).
+    """
     inserted = 0
     for request in requests:
         cursor = conn.execute(
@@ -484,3 +511,167 @@ def seed_requests(conn: sqlite3.Connection, requests: Iterable[BusinessRequest])
         inserted += cursor.rowcount
     conn.commit()
     return inserted
+
+
+# --------------------------------------------------------------------------- #
+# Phase 4: state persistence foundations
+#
+# These are deliberately *dumb* persistence primitives: they execute SQL against
+# a supplied connection and never decide business policy. The legal state machine,
+# re-verification, atomicity boundaries and idempotency rules live in the service
+# and approvals layers, which compose these helpers inside a single transaction.
+# --------------------------------------------------------------------------- #
+
+# Investigation row statuses (the ``investigations.status`` column vocabulary).
+INVESTIGATION_RUNNING = "running"
+INVESTIGATION_SUCCEEDED = "succeeded"
+INVESTIGATION_FAILED = "failed"
+INVESTIGATION_ABANDONED = "abandoned"
+
+# The columns each table must provide for this application to operate safely.
+_EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+    "requests": frozenset(
+        {"request_id", "workflow", "subject", "department", "state", "created_at"}
+    ),
+    "investigations": frozenset(
+        {
+            "run_id",
+            "request_id",
+            "status",
+            "started_at",
+            "finished_at",
+            "fixture_version",
+            "policy_version",
+            "receipt_json",
+        }
+    ),
+    "audit_events": frozenset({"id", "run_id", "request_id", "event_type", "detail", "created_at"}),
+    "decisions": frozenset({"id", "run_id", "request_id", "decision", "outcome", "decided_at"}),
+    "simulated_actions": frozenset(
+        {"id", "decision_id", "run_id", "action_type", "payload", "created_at"}
+    ),
+}
+
+
+def verify_schema(conn: sqlite3.Connection) -> None:
+    """Fail safely unless the connected database matches the expected schema.
+
+    Checks every required table and column is present and that the database has
+    no foreign-key violations. Extra columns are tolerated (a forward-compatible
+    superset), but a missing table or column means the database was created by a
+    different or older layout; we raise rather than silently operate on it.
+    """
+    for table, expected in _EXPECTED_COLUMNS.items():
+        # Table names come from this module's constants, never user input.
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        if not rows:
+            raise IncompatibleDatabaseError(f"required table {table!r} is missing")
+        present = {row["name"] for row in rows}
+        missing = expected - present
+        if missing:
+            raise IncompatibleDatabaseError(
+                f"table {table!r} is missing required column(s): {', '.join(sorted(missing))}"
+            )
+    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise IncompatibleDatabaseError(
+            f"existing database has {len(violations)} foreign-key violation(s)"
+        )
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a block atomically: commit on success, roll back on any exception.
+
+    The write statements inside the block run in one SQLite transaction, so a
+    decision + simulated action + audit events + state change either all persist
+    or none do. Locking is deferred (SQLite serialises writers and raises on a
+    conflicting concurrent writer); duplicate-write safety does not rely on lock
+    ordering — it is enforced by the UNIQUE constraints and explicit state checks.
+    """
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def get_request_row(conn: sqlite3.Connection, request_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM requests WHERE request_id = ?", (request_id,)).fetchone()
+
+
+def set_request_state(conn: sqlite3.Connection, request_id: str, state: str) -> None:
+    cursor = conn.execute("UPDATE requests SET state = ? WHERE request_id = ?", (state, request_id))
+    if cursor.rowcount == 0:
+        raise UnknownRequestError(request_id)
+
+
+def insert_investigation(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    request_id: str,
+    status: str,
+    started_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO investigations (run_id, request_id, status, started_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (run_id, request_id, status, started_at),
+    )
+
+
+def finish_investigation(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    status: str,
+    finished_at: str,
+    fixture_version: str | None = None,
+    policy_version: str | None = None,
+    receipt_json: str | None = None,
+) -> None:
+    cursor = conn.execute(
+        """
+        UPDATE investigations
+           SET status = ?, finished_at = ?, fixture_version = ?,
+               policy_version = ?, receipt_json = ?
+         WHERE run_id = ?
+        """,
+        (status, finished_at, fixture_version, policy_version, receipt_json, run_id),
+    )
+    if cursor.rowcount == 0:
+        raise RepositoryError(f"unknown investigation run {run_id!r}")
+
+
+def get_investigation(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM investigations WHERE run_id = ?", (run_id,)).fetchone()
+
+
+def running_investigations(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every investigation still marked running (used for restart recovery and
+    the one-investigation-at-a-time guard)."""
+    return conn.execute(
+        "SELECT * FROM investigations WHERE status = ?", (INVESTIGATION_RUNNING,)
+    ).fetchall()
+
+
+def current_run(conn: sqlite3.Connection, request_id: str) -> sqlite3.Row | None:
+    """The latest successfully completed investigation for a request.
+
+    When a request is ``AWAITING_REVIEW`` this is the single run whose receipt is
+    pending a human decision. Ordered by insertion (``id``) so a later retry's
+    successful run supersedes an earlier one.
+    """
+    return conn.execute(
+        """
+        SELECT * FROM investigations
+         WHERE request_id = ? AND status = ?
+         ORDER BY rowid DESC
+         LIMIT 1
+        """,
+        (request_id, INVESTIGATION_SUCCEEDED),
+    ).fetchone()
