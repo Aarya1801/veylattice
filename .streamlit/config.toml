@@ -1,13 +1,54 @@
-# Streamlit configuration. Theme values track the v2 design tokens in
-# docs/SPECIFICATION.md. The application UI is implemented in Phase 5.
+# Streamlit configuration for Veylattice.
+#
+# Native dual-theme support (Streamlit >= 1.46; verified on 1.67). Both a light
+# and a dark theme are defined with the exact v2 design tokens from
+# docs/SPECIFICATION.md and the Phase 5 brief. Users switch themes from the
+# app's "⋮" menu -> Settings -> Appearance (Light / Dark / Use system setting);
+# the system preference is respected when "Use system setting" is selected.
+# Dark is the preferred presentation theme (base = "dark").
+#
+# These native keys own the application theme. The presentation layer in
+# veylattice/ui.py mirrors the same tokens for its static CSS/HTML components via
+# the rendered app's color-scheme; theme switching never touches application state.
 
 [theme]
-base = "light"
-backgroundColor = "#FAFAF9"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#18181B"
-primaryColor = "#166C60"
-font = "sans serif"
+base = "dark"
+font = "sans-serif"
+baseRadius = "0.4rem"
+borderColor = "#404040"
+
+# Dark theme (preferred). Three surface levels: canvas, panel (sidebar),
+# elevated widgets/containers.
+[theme.dark]
+backgroundColor = "#212121"          # main canvas
+secondaryBackgroundColor = "#333333" # elevated surfaces / widgets
+textColor = "#E8E8E8"                # primary text
+primaryColor = "#5BBBA5"             # teal accent
+borderColor = "#404040"
+linkColor = "#5BBBA5"
+redColor = "#F08080"                 # error (semantic)
+orangeColor = "#E1B76A"              # warning (semantic)
+
+[theme.dark.sidebar]
+backgroundColor = "#292929"          # panel
+secondaryBackgroundColor = "#333333"
+borderColor = "#404040"
+
+# Light theme.
+[theme.light]
+backgroundColor = "#FAFAF9"          # main canvas
+secondaryBackgroundColor = "#F4F4F5" # elevated surfaces / widgets
+textColor = "#18181B"                # primary text
+primaryColor = "#166C60"             # teal accent
+borderColor = "#E4E4E7"
+linkColor = "#166C60"
+redColor = "#B91C1C"                 # error (semantic)
+orangeColor = "#A16207"              # warning (semantic)
+
+[theme.light.sidebar]
+backgroundColor = "#FFFFFF"          # panel
+secondaryBackgroundColor = "#F4F4F5"
+borderColor = "#E4E4E7"
 
 [browser]
 gatherUsageStats = false

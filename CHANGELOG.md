@@ -1,5 +1,50 @@
 # Changelog
 ## Unreleased
+### Phase 5 — User interface + visual refinement (OWNER-ACCEPTED BASELINE)
+The complete Streamlit interface over the accepted Phase 1–4 backend, followed by the
+owner-authorised visual refinement after the first implementation failed visual
+acceptance. The UI retains the existing service boundary, state machine, paid-call
+guards and all synthetic/live/replay distinctions. No backend service, dependency,
+fixture, oracle or frozen planning document changed; no live/paid API call was made.
+
+- **Application shell.** Replaced radio-button navigation with compact native sidebar
+  buttons, a clear active state, a three-layer Veylattice brand mark/wordmark, and compact
+  local-environment and run-mode indicators. The wide workspace now uses up to 1560px
+  instead of the previous 1180px cap.
+- **Requests.** Replaced the metric strip and spreadsheet dataframe with designed KPI
+  cards and a structured investigation queue. Search, department and status filters are
+  integrated; IDs use monospace; finance and IT cases have distinct restrained chips;
+  every case keeps a native, rerun-safe Open action.
+- **Decision Receipt.** Reworked the signature feature into a prominent verified
+  recommendation band with allowed/proposed-action comparison and strongly differentiated
+  native Approve recommendation / Reject controls. The Overview uses a compact policy
+  table, trusted key details, four-up coverage summary, reviewable AI summary/draft and
+  provenance; Evidence uses a compact escaped ledger; Execution retains actual trace and
+  usage reporting. Overview / Evidence / Execution remain native Streamlit tabs.
+- **Audit and Evaluation.** Replaced spreadsheet/alert defaults with a structured audit
+  activity feed, meaningful empty states and unmeasured planned-metric cards. Evaluation
+  remains honestly **not run**; no activity or metric is fabricated.
+- **Themes and presentation safety.** Native light/dark selection is preserved. Escaped
+  presentation-only HTML and controlled CSS use CSS `light-dark()` against Streamlit's
+  real `color-scheme`, applying the specified canvas/panel/elevated/border/text/accent
+  tokens in both themes. All state-changing interactions remain native Streamlit widgets.
+- **Rerun safety.** Browser inspection exposed and corrected a Streamlit hot-reload edge
+  case where cached evidence objects could outlive their imported class identity. Evidence
+  presentation now discriminates by the trusted receipt workflow/field shape, so a code
+  rerun cannot misroute finance evidence into the IT renderer.
+- **Tests.** The existing 13 offline `AppTest` interaction tests were updated for the new
+  presentation structure without weakening lifecycle, rerun, approval/rejection, retry,
+  mode-guard, receipt or audit assertions.
+- **Actual verification (2 Dec 2026).** `uv run ruff check .` and `uv run ruff format
+  --check .` pass; the full `uv run pytest -q` exits 0 with **318 tests collected/passed**;
+  focused `tests/test_ui.py` is **13 passed**; `uv lock --check` passes; no dependencies
+  changed. A real local `streamlit run` used an isolated temporary sample database.
+  Headless Chrome at 1920×1080 inspected Requests, Audit trail and Evaluation in both
+  themes plus the Decision Receipt; FIN-001 was opened and investigated in sample mode,
+  rerun persistence was observed, and light/dark switching did not trigger another run.
+  The owner accepted this visual baseline on 2 Dec 2026. Typography refinement and the
+  independent Phase 5 engineering review remain pending. Not committed or pushed yet.
+
 ### Phase 4 — Independent review ACCEPTED (PASS)
 The final independent review at `41f1df4` returned **PASS**: **all six findings
 independently resolved** (four P1, two P2, including both residual P1-3 corrections),

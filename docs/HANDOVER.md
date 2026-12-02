@@ -149,12 +149,33 @@ Non-negotiables:
     independently resolved (P1-1, P1-2, P1-3, P1-4, P2-1, P2-2); **305 tests passed**
     (15.32s); all reported quality gates passed. **Phase 4 is formally accepted and
     complete.** See `docs/reviews/PHASE_4.md`.
-- **Phase 5 (UI) — READY to begin on owner authorisation.** Native Streamlit sidebar
-  and Requests/Audit/Evaluation views; compact white/neutral v2 design; overview/
-  evidence/execution tabs, receipt and review controls; show actual state, mode and
-  metrics (see `docs/DEVELOPMENT_PLAN.md` item 5). The UI calls **only**
-  `InvestigationService` (never the DB/agent/policies directly); `app.py` is still the
-  Phase-1 placeholder.
+- **Phase 5 (UI) — OWNER-ACCEPTED VISUAL BASELINE (not committed; independent engineering
+  review pending).** The initial functional Streamlit implementation passed 318 tests but failed
+  owner visual acceptance. The owner-authorised refinement preserves every existing
+  Phase 5 interaction and the accepted backend boundaries while replacing the generic
+  presentation:
+  - **Shell:** three-layer Veylattice mark/wordmark, compact native button navigation with
+    active state, wide 1560px workspace, compact environment and mode indicators.
+  - **Requests:** designed KPI cards, integrated search/department/status filters, and a
+    structured native-action queue with monospace IDs and distinct finance/IT chips (no
+    spreadsheet dataframe).
+  - **Decision Receipt:** prominent verified recommendation band, allowed/proposed action
+    distinction, native differentiated approval/rejection, compact policy table, key
+    trusted facts, coverage summary and balanced desktop layout; native Overview / Evidence
+    / Execution tabs continue to render actual receipt/evidence/trace data.
+  - **Audit/Evaluation:** structured activity feed and meaningful empty/unmeasured states;
+    Phase 6 remains not run and no metrics/activity are fabricated.
+  - **Themes:** native selection retained; controlled presentation CSS binds the exact
+    light/dark tokens through the rendered app's real `color-scheme`; all dynamic HTML
+    values are escaped and all functional interactions remain native Streamlit widgets.
+  - **Actual verification (2 Dec 2026):** focused UI suite 13 passed; full offline suite
+    exits 0 with **318 tests collected/passed**; Ruff lint/format and `uv lock --check`
+    pass. A real local sample-mode app used an isolated temporary database. Headless Chrome
+    at 1920×1080 inspected all three primary views in both themes and the Decision Receipt;
+    FIN-001 open/investigate and rerun/theme persistence were exercised. No live/paid call,
+    credential inspection, commit or push. The owner accepted this visual baseline on
+    2 Dec 2026; typography refinement and independent Phase 5 engineering review remain
+    pending.
 - **Phases 6–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -400,6 +421,30 @@ stored receipt), `audit_trail`, `decision_for`. `approve`/`reject` delegate to
 `approvals`. Errors: `ServiceError`, `InvalidStateTransition`,
 `InvestigationInProgressError`, `StaleFinalisationError`.
 
+**`veylattice/ui.py` (Phase 5)** — the Streamlit interface; `app.py` delegates to
+`ui.main`. It depends **only** on `InvestigationService` for all state, receipts, audit
+and decisions, plus `repository.collect_case_evidence` for read-only display of scoped
+typed records and `policies`/`approvals.canonical_evidence` inside the deterministic
+`SampleInvestigator`. Key pieces:
+- `main()` — `set_page_config` (wide), the controlled dual-theme presentation system,
+  cached `AppContext`, compact native sidebar navigation and three-view dispatch. Static
+  brand/KPI/table/empty-state HTML is escaped; state changes remain native widgets.
+- `AppContext` + `_build_context(mode, model, db_path, has_key)` (an `@st.cache_resource`
+  keyed by those args, so one service/connection per process) — opens the runtime DB for
+  cross-thread Streamlit use (`_open_runtime_connection`: `open_database` verifies/inits
+  the file safely, then it is reopened with `check_same_thread=False`; access is also
+  lock-serialised) and selects the investigator by mode: `SampleInvestigator` (sample),
+  `Investigator` + `build_live_transport` (live **with** a key), or `_DisabledInvestigator`
+  (replay, or live without a key — the UI disables the control, so it is never called).
+- `SampleInvestigator` — builds a genuine authoritative receipt via
+  `policies.build_receipt` with illustrative-only summary/draft and an empty trace;
+  surfaced as "Synthetic sample", never as live model output.
+- Views: `_render_requests` (+ `_render_case_workspace`), `_render_audit`,
+  `_render_evaluation`; receipt rendering `_render_receipt` → Overview/Evidence/Execution;
+  lifecycle (`_render_investigate_controls`/`_render_live_investigate`/`_run_investigation`)
+  and decisions (`_render_review_controls`/`_decide`/`_render_decision_summary`). All
+  state-changing actions are button-gated and lock-serialised (rerun/duplicate-safe).
+
 Interaction: UI (Phase 5) → `InvestigationService` → `Investigator`/`ToolSession` →
 repository (scoped reads) and policies (pure); human decisions → `approvals` →
 `policies.verify_receipt` + atomic persistence. The model reaches data only through the
@@ -515,8 +560,9 @@ into the agent's system prompt or runtime context.**
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these
-  belong to the Phase 6 evaluation runner, not the per-case loop); UI (Phase 5); live
-  evaluation (Phase 6); release assets (Phase 7).
+  belong to the Phase 6 evaluation runner, not the per-case loop); typography refinement
+  and independent Phase 5 engineering review; live evaluation (Phase 6); release assets
+  (Phase 7).
 - **Phase 4 limitations / notes.** (1) `transaction()` uses deferred SQLite locking;
   duplicate/concurrent safety rests on the `AWAITING_REVIEW`+current-run precondition
   and the `UNIQUE(run_id)` constraints (expected races and busy/locked databases are
