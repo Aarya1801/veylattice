@@ -292,3 +292,91 @@ def test_audit_view_lists_events_after_decision(monkeypatch, db_path: Path) -> N
     assert "Investigation succeeded" in text
     assert "Decision approved" in text
     assert "Action simulated" in text
+
+
+# --------------------------------------------------------------------------- #
+# Navigation: leaving a case workspace (both mechanisms, every state)
+# --------------------------------------------------------------------------- #
+
+_CASE = "FIN-003"
+
+
+def _case_in_state(monkeypatch, db_path: Path, state: RequestState) -> AppTest:
+    """Return an app with ``_CASE`` open in its case workspace in ``state``."""
+    if state is RequestState.FAILED:
+        # Drive the case to FAILED through the real service (no model), then open it.
+        repo = FixtureRepository()
+        conn = open_database(db_path)
+        svc = InvestigationService(conn, repo, _FailInvestigator())
+        svc.start_investigation(_CASE)
+        assert svc.request_state(_CASE) is RequestState.FAILED
+        conn.close()
+        return _open_case(_make_app(monkeypatch, db_path).run(), _CASE)
+
+    at = _open_case(_make_app(monkeypatch, db_path).run(), _CASE)
+    if state is RequestState.NEW:
+        return at
+    at = _investigate(at)  # -> AWAITING_REVIEW (sample mode)
+    if state is RequestState.AWAITING_REVIEW:
+        return at
+    if state is RequestState.RESOLVED:
+        return [b for b in at.button if b.label == "Approve recommendation"][0].click().run()
+    if state is RequestState.REJECTED:
+        return [b for b in at.button if b.label == "Reject"][0].click().run()
+    raise AssertionError(f"unsupported state {state}")
+
+
+def _assert_on_queue(at: AppTest) -> None:
+    assert not at.exception
+    assert not at.session_state.get("selected_request")
+    assert "Requests" in [t.value for t in at.title]
+    assert "of 8 requests" in _markdown_text(at)
+
+
+_NAV_STATES = [
+    RequestState.NEW,
+    RequestState.AWAITING_REVIEW,
+    RequestState.RESOLVED,
+    RequestState.REJECTED,
+    RequestState.FAILED,
+]
+
+
+@pytest.mark.parametrize("state", _NAV_STATES)
+def test_sidebar_requests_button_returns_to_queue(monkeypatch, db_path: Path, state) -> None:
+    """The sidebar Requests button must ALWAYS exit a ticket to the main queue."""
+    at = _case_in_state(monkeypatch, db_path, state)
+    assert at.session_state.get("selected_request") == _CASE
+    at = _navigate(at, "Requests")
+    _assert_on_queue(at)
+
+
+@pytest.mark.parametrize("state", _NAV_STATES)
+def test_back_button_returns_to_queue(monkeypatch, db_path: Path, state) -> None:
+    """The in-workspace back control returns to the queue from every state."""
+    at = _case_in_state(monkeypatch, db_path, state)
+    back = [b for b in at.button if b.key == "back_requests"]
+    assert back, "expected the breadcrumb back control"
+    at = back[0].click().run()
+    _assert_on_queue(at)
+
+
+def test_sidebar_requests_from_other_view_shows_queue_not_stale_case(
+    monkeypatch, db_path: Path
+) -> None:
+    """Open a case, leave to Audit, then press Requests: the queue is shown, not
+    the previously selected case."""
+    at = _open_case(_make_app(monkeypatch, db_path).run(), _CASE)
+    at = _navigate(at, "Audit trail")
+    assert not at.session_state.get("selected_request")
+    at = _navigate(at, "Requests")
+    _assert_on_queue(at)
+
+
+def test_layout_reserves_space_for_fixed_header() -> None:
+    """Regression guard for the clipped breadcrumb/back control: the layout CSS
+    must neutralise and clear Streamlit's fixed header."""
+    from veylattice import ui
+
+    assert '[data-testid="stHeader"]' in ui._LAYOUT_CSS
+    assert ".block-container" in ui._LAYOUT_CSS

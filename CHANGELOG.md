@@ -1,5 +1,63 @@
 # Changelog
 ## Unreleased
+### Phase 5 — Typography, navigation and QA refinement + privacy documentation (owner-accepted)
+A focused, owner-authorised refinement on top of the **accepted visual baseline**
+(`9af1142`). Codex's unfinished tracked typography changes were first backed up to a
+named Git stash (`codex-phase5-typography-wip (unaccepted)`, stash commit
+`9f59ac2`) and the committed `veylattice/ui.py` baseline was restored (the stash was
+**not** reapplied). The accepted design, backend service boundary, state machine,
+paid-call guards and synthetic/live/replay distinctions are unchanged; no backend,
+dependency, fixture, oracle or frozen planning document changed; no live/paid API call
+was made. Source changes are confined to `veylattice/ui.py` and `tests/test_ui.py`;
+`README.md` and `docs/HANDOVER.md` additionally document production privacy
+considerations (see below).
+
+- **Navigation — sidebar.** The sidebar **Requests** button now always returns to the
+  main request queue: each sidebar navigation click clears the open-case selection
+  (`selected_request`), so pressing Requests from inside a ticket no longer re-enters the
+  case it was last viewing. Audit trail and Evaluation already ignore that selection; the
+  fix makes all three deterministic.
+- **Navigation — fixed-header clipping.** The breadcrumb and back control on the case
+  workspace were being clipped behind Streamlit's fixed header. The layout now neutralises
+  the header background and reserves top space in `.block-container` (padding-top raised
+  from 1.75rem to 4rem) so the breadcrumb/back control always clears the header.
+- **Typography.** Preserving the accepted design (no redesign, still responsive
+  rem/clamp sizing — not fixed-pixel), type sizes were raised into the requested ranges:
+  page headings 32–36px (`clamp(2rem, 2.4vw, 2.25rem)`), recommendation titles ~23px,
+  section headings ~19px, body ~15.5px, tables/navigation ~14–15px, KPI values ~30px,
+  KPI/mini labels ~13–14px, badges/metadata ~12.5px, audit numbering ~13px. Line-heights
+  were added to body, subtitle, table, recommendation, audit and KPI text for readability,
+  and the secondary (`--vl-muted`) text token was strengthened for contrast in both
+  themes (light `#71717A`→`#55555E`, dark `#A3A3A3`→`#B4B4B4`). A minor flex fix stops the
+  mode-note symbol from squishing.
+- **Tests.** Added navigation regression tests: the sidebar Requests button and the
+  in-workspace back control each return to the queue from every request state (new,
+  awaiting review, resolved, rejected, failed); a cross-view round trip (case → Audit →
+  Requests) shows the queue, not a stale case; and a guard that the layout reserves space
+  for the fixed header. Existing interaction/lifecycle/mode-guard assertions are unchanged
+  and not weakened.
+- **Production privacy considerations (documentation only).** Added a "Production privacy
+  considerations" section to `README.md` and outstanding tasks to `docs/HANDOVER.md`,
+  recording the current posture (exclusively synthetic data; request-scoped least-privilege
+  tool access; no unrestricted DB/filesystem/shell/network access by the runtime model;
+  local storage, but authorised investigation context is transmitted to Anthropic in live
+  mode), the key limitation (request scoping does not guarantee field-level confidentiality
+  or sensitive-data redaction), and proposed production mitigations (field-level
+  allowlisting/data minimisation; redaction/pseudonymisation; outbound data classification
+  and a privacy gateway; authentication and RBAC; organisation-approved or locally hosted
+  inference; encryption and retention policies). A focused outbound-payload privacy audit
+  is recorded for Phase 6 and release-documentation coverage for Phase 7. No privacy
+  infrastructure was implemented and the frozen specification is unchanged.
+- **Actual verification (2 Dec 2026).** `uv run ruff check .` and `uv run ruff format
+  --check .` pass; the full `uv run pytest` exits 0 with **330 passed** (18.19s), of which
+  `tests/test_ui.py` is **25 passed**. A real local `streamlit run` in sample mode over an
+  isolated temporary database started cleanly and served HTTP 200 with no server-side
+  errors. No automated browser was available in the implementing session, so automated
+  visual verification was not performed; the owner subsequently **visually and functionally
+  accepted** the typography and navigation refinements. No live/paid API call or credential
+  access. The backup stash (`codex-phase5-typography-wip (unaccepted)`) is retained;
+  independent Phase 5 engineering review remains pending.
+
 ### Phase 5 — User interface + visual refinement (OWNER-ACCEPTED BASELINE)
 The complete Streamlit interface over the accepted Phase 1–4 backend, followed by the
 owner-authorised visual refinement after the first implementation failed visual

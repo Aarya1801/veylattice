@@ -174,8 +174,32 @@ Non-negotiables:
     at 1920×1080 inspected all three primary views in both themes and the Decision Receipt;
     FIN-001 open/investigate and rerun/theme persistence were exercised. No live/paid call,
     credential inspection, commit or push. The owner accepted this visual baseline on
-    2 Dec 2026; typography refinement and independent Phase 5 engineering review remain
-    pending.
+    2 Dec 2026.
+  - **Typography / navigation / QA refinement (2 Dec 2026) — OWNER-ACCEPTED (committed).**
+    The owner **visually and functionally accepted** these typography and navigation
+    refinements (330 tests passed; the accepted Codex design preserved). Independent
+    Phase 5 engineering review still remains pending.
+    Owner-authorised refinement on top of the accepted baseline `9af1142`. Codex's
+    unfinished tracked typography edits were backed up to the named stash
+    `codex-phase5-typography-wip (unaccepted)` (stash commit `9f59ac2`) and the committed
+    `ui.py` baseline restored (stash **not** reapplied; `New folder/`, `.env` and the
+    runtime DB preserved; no `git clean`). Changes are confined to `veylattice/ui.py` and
+    `tests/test_ui.py`. (1) **Sidebar Requests always returns to the queue** — each sidebar
+    nav click clears `selected_request`, so it no longer re-enters the last-viewed case.
+    (2) **Fixed-header clipping fixed** — `[data-testid="stHeader"]` background neutralised
+    and `.block-container` top padding raised 1.75rem→4rem so the case-workspace
+    breadcrumb/back control clears Streamlit's fixed header. (3) **Typography raised into
+    the requested ranges** while keeping the accepted design and responsive rem/clamp
+    sizing (headings 32–36px, recommendation ~23px, sections ~19px, body ~15.5px,
+    tables/nav ~14–15px, KPI ~30px, labels ~13–14px, badges/meta ~12.5px), with added
+    line-heights and a stronger `--vl-muted` contrast token in both themes. (4) **+12
+    navigation regression tests** (sidebar button and back control from every state; a
+    cross-view round trip; a header-clearance guard). `uv run pytest` = **330 passed**;
+    Ruff lint/format clean. A local sample-mode `streamlit run` over an isolated temp DB
+    served HTTP 200 with no errors. No automated browser was available in the implementing
+    session, so automated visual verification was not performed; the owner subsequently
+    confirmed the result visually and functionally. The backup stash
+    (`codex-phase5-typography-wip (unaccepted)`, stash commit `9f59ac2`) is retained.
 - **Phases 6–7: not implemented.**
 
 ## 4. Implemented modules and interfaces
@@ -560,9 +584,27 @@ into the agent's system prompt or runtime context.**
 - Deferred: **executing** the owner-authorised one-case live smoke test
   (`uv run python -m veylattice.agent --case <ID> --confirm-live`, with purchased
   credits) and the live evaluation batch caps (8 cases, 10 attempts/case — these
-  belong to the Phase 6 evaluation runner, not the per-case loop); typography refinement
-  and independent Phase 5 engineering review; live evaluation (Phase 6); release assets
-  (Phase 7).
+  belong to the Phase 6 evaluation runner, not the per-case loop); independent Phase 5
+  engineering review; live evaluation (Phase 6); release assets (Phase 7).
+- **Production privacy — current posture and outstanding tasks (documentation only).**
+  The prototype uses exclusively synthetic data, enforces request-scoped least-privilege
+  tool access, and blocks unrestricted database/filesystem/shell/network access by the
+  runtime model; application data is stored locally, but in **live** mode the authorised
+  investigation context (request text + scoped retrieved records) is transmitted to
+  Anthropic for inference. **Request scoping does not guarantee field-level
+  confidentiality or sensitive-data redaction** — a scoped record is sent in full. The
+  README "Production privacy considerations" section documents the current safeguards,
+  this limitation, and the proposed production mitigations (field-level allowlisting and
+  data minimisation; sensitive-data redaction and pseudonymisation; outbound data
+  classification and a privacy gateway; authentication and RBAC; organisation-approved or
+  locally hosted inference; encryption and data-retention policies). No privacy
+  infrastructure is implemented now, and the frozen specification is unchanged. Outstanding
+  tasks:
+  - **Phase 6:** perform a focused outbound API payload privacy audit — verify that
+    credentials, unrelated records and unnecessary sensitive fields are **not** transmitted
+    to the inference provider; document the actual findings and limitations.
+  - **Phase 7:** include the existing privacy safeguards, their limitations and the proposed
+    production mitigations in the release documentation.
 - **Phase 4 limitations / notes.** (1) `transaction()` uses deferred SQLite locking;
   duplicate/concurrent safety rests on the `AWAITING_REVIEW`+current-run precondition
   and the `UNIQUE(run_id)` constraints (expected races and busy/locked databases are
