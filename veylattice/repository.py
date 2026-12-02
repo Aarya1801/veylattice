@@ -19,6 +19,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -458,26 +459,60 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+# The schema version this build creates and understands. Stamped into SQLite's
+# built-in ``PRAGMA user_version`` on a fresh database and checked on open.
+# Version 0 is the legacy, unversioned Phase-4 layout (identical structure, no
+# stamped version); it is accepted only after full structural verification.
+SCHEMA_VERSION = 1
+_SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({0, SCHEMA_VERSION})
+
+_OUR_TABLES: tuple[str, ...] = (
+    "requests",
+    "investigations",
+    "audit_events",
+    "decisions",
+    "simulated_actions",
+)
+
+
 def initialise_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
 
-def open_database(db_path: Path | str) -> sqlite3.Connection:
-    """Open (creating parent directories for file databases), ensure schema, and
-    verify compatibility.
+def _database_has_our_tables(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
+        "('requests','investigations','audit_events','decisions','simulated_actions')"
+    ).fetchall()
+    return len(rows) > 0
 
-    Opening an existing database whose schema does not provide the required
-    tables and columns raises :class:`IncompatibleDatabaseError` instead of
-    silently operating on (or overwriting) it. Nothing stored is ever deleted.
+
+def open_database(db_path: Path | str) -> sqlite3.Connection:
+    """Open a runtime database, verifying an existing one *before* writing to it.
+
+    Fresh (no application tables, ``user_version`` 0) databases are created and
+    stamped with :data:`SCHEMA_VERSION`. An existing database is **verified
+    before any schema-writing operation** (:func:`verify_schema`): required
+    tables, columns, primary keys, NOT NULL, UNIQUE constraints and foreign-key
+    definitions are checked via PRAGMAs, and the stamped ``user_version`` must be
+    supported. An incompatible database is rejected with
+    :class:`IncompatibleDatabaseError` and is **never** modified, reset, repaired
+    or deleted.
     """
     path = Path(db_path)
     if path.parent and str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(path)
-    initialise_schema(conn)
     try:
-        verify_schema(conn)
+        user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if _database_has_our_tables(conn) or user_version != 0:
+            # Pre-existing database: verify compatibility BEFORE any write.
+            verify_schema(conn)
+        else:
+            # Fresh database: create the schema and stamp the version.
+            initialise_schema(conn)
     except IncompatibleDatabaseError:
         conn.close()
         raise
@@ -528,50 +563,187 @@ INVESTIGATION_SUCCEEDED = "succeeded"
 INVESTIGATION_FAILED = "failed"
 INVESTIGATION_ABANDONED = "abandoned"
 
-# The columns each table must provide for this application to operate safely.
-_EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
-    "requests": frozenset(
-        {"request_id", "workflow", "subject", "department", "state", "created_at"}
+
+# The structural contract each table must satisfy. ``columns`` maps a required
+# column name to whether it must be NOT NULL; ``pk`` is the primary-key column
+# set; ``unique`` is the set of required UNIQUE column-sets (beyond the PK); and
+# ``foreign_keys`` is the set of required (from-columns, parent-table,
+# to-columns) definitions. Extra columns/constraints are tolerated (forward
+# compatible); anything required but absent or mismatched is incompatible.
+@dataclass(frozen=True)
+class _TableSpec:
+    columns: dict[str, bool]  # name -> required NOT NULL
+    pk: frozenset[str]
+    unique: frozenset[frozenset[str]]
+    foreign_keys: frozenset[tuple[tuple[str, ...], str, tuple[str, ...]]]
+
+
+_SCHEMA_SPEC: dict[str, _TableSpec] = {
+    "requests": _TableSpec(
+        columns={
+            "request_id": True,
+            "workflow": True,
+            "subject": True,
+            "department": True,
+            "state": True,
+            "created_at": True,
+        },
+        pk=frozenset({"request_id"}),
+        unique=frozenset(),
+        foreign_keys=frozenset(),
     ),
-    "investigations": frozenset(
-        {
-            "run_id",
-            "request_id",
-            "status",
-            "started_at",
-            "finished_at",
-            "fixture_version",
-            "policy_version",
-            "receipt_json",
-        }
+    "investigations": _TableSpec(
+        columns={
+            "run_id": True,
+            "request_id": True,
+            "status": True,
+            "started_at": True,
+            "finished_at": False,
+            "fixture_version": False,
+            "policy_version": False,
+            "receipt_json": False,
+        },
+        pk=frozenset({"run_id"}),
+        unique=frozenset({frozenset({"run_id", "request_id"})}),
+        foreign_keys=frozenset({(("request_id",), "requests", ("request_id",))}),
     ),
-    "audit_events": frozenset({"id", "run_id", "request_id", "event_type", "detail", "created_at"}),
-    "decisions": frozenset({"id", "run_id", "request_id", "decision", "outcome", "decided_at"}),
-    "simulated_actions": frozenset(
-        {"id", "decision_id", "run_id", "action_type", "payload", "created_at"}
+    "audit_events": _TableSpec(
+        columns={
+            "id": False,
+            "run_id": False,
+            "request_id": True,
+            "event_type": True,
+            "detail": False,
+            "created_at": True,
+        },
+        pk=frozenset({"id"}),
+        unique=frozenset(),
+        foreign_keys=frozenset(
+            {
+                (("run_id", "request_id"), "investigations", ("run_id", "request_id")),
+                (("request_id",), "requests", ("request_id",)),
+            }
+        ),
+    ),
+    "decisions": _TableSpec(
+        columns={
+            "id": False,
+            "run_id": True,
+            "request_id": True,
+            "decision": True,
+            "outcome": False,
+            "decided_at": True,
+        },
+        pk=frozenset({"id"}),
+        unique=frozenset({frozenset({"run_id"}), frozenset({"id", "run_id"})}),
+        foreign_keys=frozenset(
+            {(("run_id", "request_id"), "investigations", ("run_id", "request_id"))}
+        ),
+    ),
+    "simulated_actions": _TableSpec(
+        columns={
+            "id": False,
+            "decision_id": True,
+            "run_id": True,
+            "action_type": True,
+            "payload": False,
+            "created_at": True,
+        },
+        pk=frozenset({"id"}),
+        unique=frozenset({frozenset({"run_id"})}),
+        foreign_keys=frozenset({(("decision_id", "run_id"), "decisions", ("id", "run_id"))}),
     ),
 }
+
+
+def _actual_unique_sets(conn: sqlite3.Connection, table: str) -> set[frozenset[str]]:
+    """UNIQUE column-sets declared on a table (explicit UNIQUE constraints)."""
+    sets: set[frozenset[str]] = set()
+    for index in conn.execute(f"PRAGMA index_list({table})").fetchall():
+        # origin 'u' = a UNIQUE constraint; 'pk' is checked separately; 'c' is a
+        # plain (non-unique or user) index.
+        if index["unique"] and index["origin"] == "u":
+            cols = {
+                info["name"]
+                for info in conn.execute(f"PRAGMA index_info({index['name']})").fetchall()
+            }
+            sets.add(frozenset(cols))
+    return sets
+
+
+def _actual_foreign_keys(
+    conn: sqlite3.Connection, table: str
+) -> set[tuple[tuple[str, ...], str, tuple[str, ...]]]:
+    """Foreign-key definitions on a table as (from-columns, parent, to-columns)."""
+    grouped: dict[int, list] = {}
+    for row in conn.execute(f"PRAGMA foreign_key_list({table})").fetchall():
+        grouped.setdefault(row["id"], []).append(row)
+    result: set[tuple[tuple[str, ...], str, tuple[str, ...]]] = set()
+    for rows in grouped.values():
+        rows.sort(key=lambda r: r["seq"])
+        from_cols = tuple(r["from"] for r in rows)
+        to_cols = tuple(r["to"] for r in rows)
+        parent = rows[0]["table"]
+        result.add((from_cols, parent, to_cols))
+    return result
 
 
 def verify_schema(conn: sqlite3.Connection) -> None:
     """Fail safely unless the connected database matches the expected schema.
 
-    Checks every required table and column is present and that the database has
-    no foreign-key violations. Extra columns are tolerated (a forward-compatible
-    superset), but a missing table or column means the database was created by a
-    different or older layout; we raise rather than silently operate on it.
+    Verifies, via PRAGMAs and without modifying anything: the stamped
+    ``user_version`` is supported; every required table exists; every required
+    column is present with the required NOT NULL; the primary key, the required
+    UNIQUE constraints and the required foreign-key definitions match; and there
+    are no outstanding foreign-key violations. Extra columns/constraints are
+    tolerated. Any required element missing or mismatched raises
+    :class:`IncompatibleDatabaseError`; the database is never altered.
     """
-    for table, expected in _EXPECTED_COLUMNS.items():
+    user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if user_version not in _SUPPORTED_SCHEMA_VERSIONS:
+        raise IncompatibleDatabaseError(
+            f"database schema version {user_version} is not supported "
+            f"(supported: {sorted(_SUPPORTED_SCHEMA_VERSIONS)})"
+        )
+
+    for table, spec in _SCHEMA_SPEC.items():
         # Table names come from this module's constants, never user input.
-        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-        if not rows:
+        info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        if not info:
             raise IncompatibleDatabaseError(f"required table {table!r} is missing")
-        present = {row["name"] for row in rows}
-        missing = expected - present
-        if missing:
+        by_name = {row["name"]: row for row in info}
+        actual_pk = frozenset(name for name, row in by_name.items() if row["pk"])
+
+        for column, must_not_null in spec.columns.items():
+            if column not in by_name:
+                raise IncompatibleDatabaseError(f"table {table!r} is missing column {column!r}")
+            # A primary-key column's non-nullness is enforced by the PK itself, so
+            # SQLite reports notnull=0 for a ``TEXT PRIMARY KEY``; accept either.
+            if must_not_null and not by_name[column]["notnull"] and column not in actual_pk:
+                raise IncompatibleDatabaseError(
+                    f"table {table!r} column {column!r} must be NOT NULL"
+                )
+
+        if actual_pk != spec.pk:
             raise IncompatibleDatabaseError(
-                f"table {table!r} is missing required column(s): {', '.join(sorted(missing))}"
+                f"table {table!r} primary key {sorted(actual_pk)} != expected {sorted(spec.pk)}"
             )
+
+        actual_unique = _actual_unique_sets(conn, table)
+        missing_unique = spec.unique - actual_unique
+        if missing_unique:
+            raise IncompatibleDatabaseError(
+                f"table {table!r} is missing required UNIQUE constraint(s): "
+                f"{[sorted(u) for u in missing_unique]}"
+            )
+
+        actual_fks = _actual_foreign_keys(conn, table)
+        missing_fks = spec.foreign_keys - actual_fks
+        if missing_fks:
+            raise IncompatibleDatabaseError(
+                f"table {table!r} is missing required foreign key(s): {sorted(missing_fks)}"
+            )
+
     violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise IncompatibleDatabaseError(
@@ -645,6 +817,54 @@ def finish_investigation(
     )
     if cursor.rowcount == 0:
         raise RepositoryError(f"unknown investigation run {run_id!r}")
+
+
+def finish_investigation_cas(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    expected_status: str,
+    new_status: str,
+    finished_at: str,
+    fixture_version: str | None = None,
+    policy_version: str | None = None,
+    receipt_json: str | None = None,
+) -> bool:
+    """Compare-and-set finalisation: only transition the run if it is *still* in
+    ``expected_status``. Returns ``True`` if it applied, ``False`` if the run was
+    no longer in the expected status (e.g. already recovered/abandoned), so a
+    stale finalisation can never resurrect an abandoned run to success."""
+    cursor = conn.execute(
+        """
+        UPDATE investigations
+           SET status = ?, finished_at = ?, fixture_version = ?,
+               policy_version = ?, receipt_json = ?
+         WHERE run_id = ? AND status = ?
+        """,
+        (
+            new_status,
+            finished_at,
+            fixture_version,
+            policy_version,
+            receipt_json,
+            run_id,
+            expected_status,
+        ),
+    )
+    return cursor.rowcount == 1
+
+
+def compare_and_set_request_state(
+    conn: sqlite3.Connection, request_id: str, expected: str, new: str
+) -> bool:
+    """Transition a request's state only if it is currently ``expected``. Returns
+    whether the transition applied (``False`` means the state had changed under
+    us — a lost race)."""
+    cursor = conn.execute(
+        "UPDATE requests SET state = ? WHERE request_id = ? AND state = ?",
+        (new, request_id, expected),
+    )
+    return cursor.rowcount == 1
 
 
 def get_investigation(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:

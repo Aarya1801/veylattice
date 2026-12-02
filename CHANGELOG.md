@@ -1,5 +1,52 @@
 # Changelog
 ## Unreleased
+### Phase 4 — Independent review corrections (Codex)
+Corrections for six findings (four P1, two P2) from the independent Codex review of
+`dbbfd06..2b07583` (see `docs/reviews/PHASE_4.md`). Codex confirmed 276 passing tests,
+all eight canonical investigations and approvals, transaction rollback and the
+at-most-one-execution guarantee, but found reproducible defects. All six were corrected
+under owner authorisation within Phase 4 only; no new dependencies, no frozen-doc/
+fixture/oracle changes, no UI or evaluation-runner work, no live/paid call, no
+credentials read. Independent verification remains pending.
+- **P1-1 — persisted receipt integrity (`approvals.py`, `service.py`):** the receipt is
+  now bound to the actual persisted investigation (`run_id`/`request_id`) at storage and
+  approval (forged run ids rejected); a canonical SHA-256 receipt digest is persisted
+  independently in the success audit event and re-checked before approval (tamper
+  evidence, not a security boundary); and approval re-verification reconstructs evidence
+  **canonically from the snapshot** (`canonical_evidence`, a `RetrievalLedger` replay)
+  instead of from the receipt's own ledger, so `verify_receipt` genuinely rejects forged
+  evidence/**source** fields rather than comparing the receipt to itself.
+- **P1-2 — recovery and stale finalisation (`service.py`, `repository.py`):**
+  finalisation is now compare-and-set against the expected running status and request
+  state (`finish_investigation_cas`, `compare_and_set_request_state`), so a stale/
+  abandoned run can never become successful (`StaleFinalisationError` on a lost race);
+  recovery reclaims a running run only once its lease (`RECOVERY_LEASE_SECONDS`, > the
+  120s deadline) has expired, preserving genuinely active runs — a minimal cross-process
+  ownership mechanism for the local app.
+- **P1-3 — schema compatibility (`repository.py`):** an existing database is verified
+  **before** any schema write; `verify_schema` checks columns, NOT NULL, the primary
+  key, UNIQUE constraints and foreign keys via PRAGMAs and validates an explicit
+  `PRAGMA user_version` (`SCHEMA_VERSION`); incompatible or unknown-version databases are
+  rejected and never modified, reset or deleted.
+- **P1-4 — sensitive failure information (`service.py`):** only a bounded, whitelisted
+  failure classification is persisted (`SAFE_FAILURE_REASONS`); raw exception/provider
+  messages (which could carry credentials, paths or response content) are never written
+  to investigation or audit records.
+- **P2-1 — final Decision Receipt projection (`service.py`):** `final_receipt` projects
+  the authoritative persisted decision state and audit event ids onto a copy of the
+  receipt without mutating the stored receipt, preserving its integrity re-verification.
+- **P2-2 — concurrent decision handling (`approvals.py`):** expected `UNIQUE(run_id)`
+  races translate to `AlreadyDecidedError` and busy/locked databases to
+  `ConcurrencyError` (after rollback); unrelated integrity errors are not concealed.
+- **Tests (+21):** `tests/test_phase4_review.py`, one or more reproducing each finding
+  and asserting the fix (forged source/run-id/digest, lease recovery vs active runs,
+  stale finalisation, retry overlap, schema version/unique/foreign-key/verify-before-
+  write, secret-bearing failures, decision projection, UNIQUE/busy/unrelated-error
+  translation and an approval/rejection race).
+- Verification: `uv run ruff check .` and `uv run ruff format --check .` pass; `uv run
+  pytest` = **297 passed** (276 prior + 21); `uv lock --check` unchanged; `git diff
+  --check` clean. **Stopped at the Phase 4 review gate; not committed.**
+
 ### Phase 4 — Approval and audit (IMPLEMENTED; awaiting review gate)
 The persistence, state machine, human-decision and audit layer. Implements only the
 authorised Phase 4 requirements; no UI (Phase 5), no evaluation runner (Phase 6), no

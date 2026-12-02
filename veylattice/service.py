@@ -31,16 +31,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from . import approvals, audit
-from .agent import InvestigationResult
-from .models import DecisionReceipt, RequestState
+from .agent import FailureReason, InvestigationResult
+from .models import DecisionReceipt, DecisionState, RequestState
 from .repository import (
     INVESTIGATION_ABANDONED,
     INVESTIGATION_FAILED,
     INVESTIGATION_RUNNING,
     INVESTIGATION_SUCCEEDED,
     FixtureRepository,
+    compare_and_set_request_state,
     current_run,
-    finish_investigation,
+    finish_investigation_cas,
     get_request_row,
     insert_investigation,
     running_investigations,
@@ -49,6 +50,20 @@ from .repository import (
     transaction,
     verify_schema,
 )
+
+# Only bounded, safe failure classifications are persisted — never raw exception
+# or provider text (which could carry credentials, paths or response content).
+SAFE_FAILURE_REASONS: frozenset[str] = frozenset(
+    {reason.value for reason in FailureReason}
+    | {"unexpected_error", "receipt_integrity", "unknown"}
+)
+
+# A running investigation younger than this lease is treated as genuinely active
+# and is never reclaimed by recovery; an older one is an orphan from a crashed
+# run. The lease comfortably exceeds the agent's 120s deadline so a live run is
+# never abandoned. This is the minimal cross-process ownership mechanism suitable
+# for a single-user local app (a server would use durable leases/locks).
+RECOVERY_LEASE_SECONDS = 300.0
 
 # The legal request state machine. A transition not listed here is rejected.
 LEGAL_TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
@@ -77,8 +92,25 @@ class InvestigationInProgressError(ServiceError):
     """A new investigation was requested while one is already running."""
 
 
+class StaleFinalisationError(ServiceError):
+    """An investigation's run was recovered/abandoned before it could be
+    finalised, so its (otherwise successful) result was discarded rather than
+    resurrecting the abandoned run."""
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _iso_elapsed(start_iso: str, now_iso: str) -> float | None:
+    """Seconds between two ISO-8601 timestamps, or ``None`` if either is
+    unparseable (treated by recovery as an orphan)."""
+    try:
+        start = datetime.fromisoformat(start_iso)
+        now = datetime.fromisoformat(now_iso)
+    except (ValueError, TypeError):
+        return None
+    return (now - start).total_seconds()
 
 
 @dataclass(frozen=True)
@@ -97,6 +129,7 @@ class InvestigationService:
         *,
         now: Callable[[], str] = _utc_now,
         run_id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
+        recovery_lease_seconds: float = RECOVERY_LEASE_SECONDS,
         seed: bool = True,
         recover: bool = True,
     ) -> None:
@@ -105,6 +138,7 @@ class InvestigationService:
         self._investigator = investigator
         self._now = now
         self._run_id_factory = run_id_factory
+        self._recovery_lease = recovery_lease_seconds
         # Fail safely on an incompatible database before any writes.
         verify_schema(conn)
         if seed:
@@ -129,12 +163,49 @@ class InvestigationService:
         return RequestState(row["state"])
 
     def get_receipt(self, request_id: str) -> DecisionReceipt | None:
-        """The receipt of the current completed run, if any (parsed, not trusted
-        as verified — approval always re-verifies)."""
+        """The *original* persisted receipt of the current completed run, if any,
+        exactly as stored (not trusted as verified — approval always re-verifies).
+        Use :meth:`final_receipt` for the decision-aware projection."""
         run = current_run(self._conn, request_id)
         if run is None or run["receipt_json"] is None:
             return None
         return DecisionReceipt.model_validate_json(run["receipt_json"])
+
+    def final_receipt(self, request_id: str) -> DecisionReceipt | None:
+        """A decision-aware projection of the current run's receipt.
+
+        Reflects the authoritative persisted decision state (``RESOLVED`` /
+        ``REJECTED`` / ``PENDING_REVIEW``) and the associated audit event IDs,
+        projected onto a *copy* of the original receipt. The stored receipt (and
+        its digest) is never mutated, so its integrity re-verification at approval
+        is preserved. Reconstructed purely from the decision and audit records, so
+        it survives a database reopening.
+        """
+        run = current_run(self._conn, request_id)
+        if run is None or run["receipt_json"] is None:
+            return None
+        receipt = DecisionReceipt.model_validate_json(run["receipt_json"])
+        decision = approvals.decision_for_run(self._conn, run["run_id"])
+        events = audit.read_events(self._conn, run_id=run["run_id"])
+        audit_ids = tuple(
+            event.id
+            for event in events
+            if event.event_type
+            in (
+                audit.EVENT_DECISION_APPROVED,
+                audit.EVENT_DECISION_REJECTED,
+                audit.EVENT_ACTION_SIMULATED,
+            )
+        )
+        if decision is None:
+            decision_state = DecisionState.PENDING_REVIEW
+        elif decision["decision"] == approvals.DECISION_APPROVED:
+            decision_state = DecisionState.RESOLVED
+        else:
+            decision_state = DecisionState.REJECTED
+        return receipt.model_copy(
+            update={"decision_state": decision_state, "audit_event_ids": audit_ids}
+        )
 
     def audit_trail(
         self, *, request_id: str | None = None, run_id: str | None = None
@@ -150,28 +221,45 @@ class InvestigationService:
     # -- restart recovery -------------------------------------------------- #
 
     def recover(self) -> RecoveryReport:
-        """Mark any investigation left ``running`` (e.g. after a crash) as
-        abandoned and return its request to ``FAILED`` so it can be retried."""
+        """Reclaim orphaned investigations without abandoning genuinely active ones.
+
+        A ``running`` investigation is reclaimed (marked ``abandoned`` and its
+        request returned to ``FAILED``) only if its lease has expired — i.e. it is
+        older than ``recovery_lease_seconds`` — so a run that is still in progress
+        (younger than the lease) is preserved. Both the status change and the
+        request-state change are compare-and-set, so recovery never clobbers a run
+        that finalised concurrently or a request whose state has since changed.
+        """
+        now_iso = self._now()
         abandoned: list[str] = []
         with transaction(self._conn):
             for run in running_investigations(self._conn):
                 run_id = run["run_id"]
                 request_id = run["request_id"]
-                finish_investigation(
+                elapsed = _iso_elapsed(run["started_at"], now_iso)
+                if elapsed is not None and elapsed <= self._recovery_lease:
+                    continue  # still within its lease: a genuinely active run
+                # Compare-and-set: only abandon if it is STILL running.
+                if not finish_investigation_cas(
                     self._conn,
                     run_id=run_id,
-                    status=INVESTIGATION_ABANDONED,
-                    finished_at=self._now(),
+                    expected_status=INVESTIGATION_RUNNING,
+                    new_status=INVESTIGATION_ABANDONED,
+                    finished_at=now_iso,
+                ):
+                    continue  # finalised under us; leave it
+                compare_and_set_request_state(
+                    self._conn,
+                    request_id,
+                    RequestState.INVESTIGATING.value,
+                    RequestState.FAILED.value,
                 )
-                row = get_request_row(self._conn, request_id)
-                if row is not None and RequestState(row["state"]) is RequestState.INVESTIGATING:
-                    set_request_state(self._conn, request_id, RequestState.FAILED.value)
                 audit.record_event(
                     self._conn,
                     request_id=request_id,
                     run_id=run_id,
                     event_type=audit.EVENT_INVESTIGATION_ABANDONED,
-                    detail={"reason": "run was still in progress at startup"},
+                    detail={"reason": "run lease expired; reclaimed as orphaned"},
                 )
                 abandoned.append(run_id)
         return RecoveryReport(abandoned_runs=tuple(abandoned))
@@ -220,37 +308,72 @@ class InvestigationService:
 
         # Phase 2: run the model loop with NO database lock held. The Investigator
         # always returns a typed result; an unexpected exception is still recorded
-        # as a failure so the run never remains stuck "running".
+        # as a failure (safe reason only) so the run never remains stuck "running".
         try:
             result = self._investigator.investigate(request_id, run_id=run_id)
-        except Exception as exc:
+        except Exception:
             with transaction(self._conn):
-                self._persist_failure(request_id, run_id, "unexpected_error", str(exc))
+                self._persist_failure(request_id, run_id, "unexpected_error")
             raise
 
-        # Phase 3: persist the outcome atomically.
+        # Phase 3: persist the outcome atomically with compare-and-set finalisation.
+        stale = False
+        integrity_failed = False
         with transaction(self._conn):
             if result.succeeded and result.receipt is not None:
-                self._persist_success(request_id, run_id, result)
+                receipt = result.receipt
+                # P1-1: the receipt must bind to the actual persisted investigation.
+                if receipt.run_id != run_id or receipt.request_id != request_id:
+                    self._persist_failure(request_id, run_id, "receipt_integrity")
+                    integrity_failed = True
+                elif not self._persist_success(request_id, run_id, result):
+                    stale = True  # the run was reclaimed before finalisation
             else:
                 reason = result.failure.reason.value if result.failure else "unknown"
-                message = result.failure.message if result.failure else "no result"
-                self._persist_failure(request_id, run_id, reason, message)
+                self._persist_failure(request_id, run_id, reason)
+
+        if integrity_failed:
+            raise ServiceError(
+                f"receipt for run {run_id} did not bind to the investigation; recorded as failed"
+            )
+        if stale:
+            raise StaleFinalisationError(
+                f"run {run_id} was abandoned before finalisation; success discarded"
+            )
         return result
 
-    def _persist_success(self, request_id: str, run_id: str, result: InvestigationResult) -> None:
+    def _persist_success(self, request_id: str, run_id: str, result: InvestigationResult) -> bool:
+        """Compare-and-set a running investigation to succeeded. Returns ``False``
+        (changing nothing) if the run was no longer running — so a stale/abandoned
+        run can never be resurrected to success."""
         receipt = result.receipt
         assert receipt is not None
-        finish_investigation(
+        receipt_json = receipt.model_dump_json()
+        applied = finish_investigation_cas(
             self._conn,
             run_id=run_id,
-            status=INVESTIGATION_SUCCEEDED,
+            expected_status=INVESTIGATION_RUNNING,
+            new_status=INVESTIGATION_SUCCEEDED,
             finished_at=self._now(),
             fixture_version=receipt.fixture_version,
             policy_version=receipt.policy_version,
-            receipt_json=receipt.model_dump_json(),
+            receipt_json=receipt_json,
         )
-        set_request_state(self._conn, request_id, RequestState.AWAITING_REVIEW.value)
+        if not applied:
+            return False
+        # Tie the request transition to this run: only AWAITING_REVIEW from
+        # INVESTIGATING. If the request state changed under us, roll back.
+        if not compare_and_set_request_state(
+            self._conn,
+            request_id,
+            RequestState.INVESTIGATING.value,
+            RequestState.AWAITING_REVIEW.value,
+        ):
+            raise StaleFinalisationError(
+                f"request {request_id} state changed during finalisation of {run_id}"
+            )
+        # P1-1: persist a canonical receipt digest independently of the receipt
+        # itself (in this success audit event), atomically with the receipt.
         audit.record_event(
             self._conn,
             request_id=request_id,
@@ -260,25 +383,35 @@ class InvestigationService:
                 "outcome": receipt.allowed_outcome.value,
                 "model": result.model,
                 "elapsed_s": result.elapsed_s,
+                "receipt_digest": approvals.receipt_digest(receipt_json),
             },
         )
+        return True
 
-    def _persist_failure(self, request_id: str, run_id: str, reason: str, message: str) -> None:
-        finish_investigation(
+    def _persist_failure(self, request_id: str, run_id: str, reason: str) -> None:
+        """Compare-and-set a running investigation to failed, recording only a
+        bounded, safe failure classification (never raw exception/provider text)."""
+        safe_reason = reason if reason in SAFE_FAILURE_REASONS else "unknown"
+        if not finish_investigation_cas(
             self._conn,
             run_id=run_id,
-            status=INVESTIGATION_FAILED,
+            expected_status=INVESTIGATION_RUNNING,
+            new_status=INVESTIGATION_FAILED,
             finished_at=self._now(),
+        ):
+            return  # already terminal (e.g. reclaimed by recovery); nothing to do
+        compare_and_set_request_state(
+            self._conn,
+            request_id,
+            RequestState.INVESTIGATING.value,
+            RequestState.FAILED.value,
         )
-        row = get_request_row(self._conn, request_id)
-        if row is not None and RequestState(row["state"]) is RequestState.INVESTIGATING:
-            set_request_state(self._conn, request_id, RequestState.FAILED.value)
         audit.record_event(
             self._conn,
             request_id=request_id,
             run_id=run_id,
             event_type=audit.EVENT_INVESTIGATION_FAILED,
-            detail={"reason": reason, "message": message},
+            detail={"reason": safe_reason},
         )
 
     # -- human decisions (delegated) --------------------------------------- #

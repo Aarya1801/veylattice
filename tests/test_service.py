@@ -14,7 +14,7 @@ import sqlite3
 
 import pytest
 
-from veylattice import audit, policies
+from veylattice import approvals, audit, policies
 from veylattice.agent import FailureReason, InvestigationFailure, InvestigationResult
 from veylattice.models import RequestState, VerificationStatus, Workflow
 from veylattice.repository import (
@@ -58,7 +58,10 @@ class SuccessInvestigator:
     def investigate(self, request_id: str, *, run_id: str) -> InvestigationResult:
         self.calls.append((request_id, run_id))
         request = self._repo.get_request(request_id)
-        evidence = self._repo.collect_case_evidence(request_id)
+        # Build the receipt from ledger-replayed evidence — exactly as the real
+        # agent does from its observed retrieval ledger — so the persisted receipt
+        # matches what approval reconstructs canonically from the snapshot.
+        evidence = approvals.canonical_evidence(self._repo, request)
         evaluation = policies.evaluate(request, evidence, self._repo.catalogue)
         outcome = evaluation.allowed_outcome
         receipt = policies.build_receipt(
