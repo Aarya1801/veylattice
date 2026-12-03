@@ -32,13 +32,14 @@ from datetime import UTC, datetime
 
 from . import approvals, audit
 from .agent import FailureReason, InvestigationResult
-from .models import DecisionReceipt, DecisionState, RequestState
+from .models import DecisionReceipt, DecisionState, FinanceEvidence, ItEvidence, RequestState
 from .repository import (
     INVESTIGATION_ABANDONED,
     INVESTIGATION_FAILED,
     INVESTIGATION_RUNNING,
     INVESTIGATION_SUCCEEDED,
     FixtureRepository,
+    RepositoryError,
     compare_and_set_request_state,
     current_run,
     finish_investigation_cas,
@@ -50,6 +51,10 @@ from .repository import (
     transaction,
     verify_schema,
 )
+
+# The documented run provenance recorded per investigation. A run started before
+# provenance was persisted (legacy) reports as UNKNOWN_MODE — never guessed.
+UNKNOWN_MODE = "unknown"
 
 # Only bounded, safe failure classifications are persisted — never raw exception
 # or provider text (which could carry credentials, paths or response content).
@@ -132,11 +137,16 @@ class InvestigationService:
         recovery_lease_seconds: float = RECOVERY_LEASE_SECONDS,
         seed: bool = True,
         recover: bool = True,
+        mode: str = UNKNOWN_MODE,
     ) -> None:
         self._conn = conn
         self._repo = repository
         self._investigator = investigator
         self._now = now
+        # Immutable run provenance (sample/replay/live) stamped on each run's
+        # started audit event, so persisted receipts/execution are later rendered
+        # by the run's own mode, not the app's current mode (H2).
+        self._mode = mode
         self._run_id_factory = run_id_factory
         self._recovery_lease = recovery_lease_seconds
         # Fail safely on an incompatible database before any writes.
@@ -217,6 +227,73 @@ class InvestigationService:
         if run is None:
             return None
         return approvals.decision_for_run(self._conn, run["run_id"])
+
+    # -- narrow read accessors for the UI (M3) ----------------------------- #
+    # The UI renders only through these; it never touches the repository or the
+    # policy engine directly, keeping rendering separate from data/policy ops.
+
+    def list_requests(self):
+        """The immutable business requests (read-only, for inbox rendering)."""
+        return self._repo.list_requests()
+
+    def get_request(self, request_id: str):
+        """One business request by id (raises for an unknown id)."""
+        return self._repo.get_request(request_id)
+
+    def case_evidence(self, request_id: str) -> FinanceEvidence | ItEvidence | None:
+        """Scoped typed evidence for *display only* (immutable, deterministic).
+
+        Returns ``None`` if the scoped evidence cannot be loaded; never raises
+        into the UI. Does not touch the agent, the model or any mutable state.
+        """
+        try:
+            return self._repo.collect_case_evidence(request_id)
+        except (RepositoryError, ValueError):
+            return None
+
+    def run_provenance(self, run_id: str) -> str:
+        """The immutable run mode (sample/replay/live) recorded at start.
+
+        Read from the run's ``investigation_started`` audit event. A run started
+        before provenance was persisted (legacy) returns :data:`UNKNOWN_MODE` —
+        provenance is never invented (H2).
+        """
+        for event in audit.read_events(self._conn, run_id=run_id):
+            if event.event_type == audit.EVENT_INVESTIGATION_STARTED:
+                detail = event.detail_data() or {}
+                mode = detail.get("mode")
+                return mode if isinstance(mode, str) and mode else UNKNOWN_MODE
+        return UNKNOWN_MODE
+
+    def verify_current_receipt(self, request_id: str) -> bool:
+        """Re-verify the current run's persisted receipt *now*, for display (M1).
+
+        Reuses the exact authoritative mechanism approval uses
+        (:func:`approvals.verify_persisted_receipt` + the independent digest):
+        binding, tamper-evident digest recheck, and domain re-verification against
+        canonically reconstructed evidence. Returns ``True`` only when all pass, so
+        the UI never labels a tampered or unverifiable receipt "Verified". This is
+        read-only and does not weaken or replace the approval-time re-verification.
+        """
+        run = current_run(self._conn, request_id)
+        if run is None or run["receipt_json"] is None:
+            return False
+        try:
+            request = self._repo.get_request(request_id)
+            receipt = DecisionReceipt.model_validate_json(run["receipt_json"])
+            approvals.verify_persisted_receipt(
+                self._repo,
+                request,
+                receipt,
+                expected_run_id=run["run_id"],
+                receipt_json=run["receipt_json"],
+                stored_digest=approvals.stored_receipt_digest(self._conn, run["run_id"]),
+            )
+        except Exception:
+            # Any failure (verification, binding, digest, parse) means "not
+            # verified" for display purposes; never surfaced as verified.
+            return False
+        return True
 
     # -- restart recovery -------------------------------------------------- #
 
@@ -303,7 +380,7 @@ class InvestigationService:
                 request_id=request_id,
                 run_id=run_id,
                 event_type=audit.EVENT_INVESTIGATION_STARTED,
-                detail={"run_id": run_id},
+                detail={"run_id": run_id, "mode": self._mode},
             )
 
         # Phase 2: run the model loop with NO database lock held. The Investigator

@@ -61,7 +61,27 @@ from typing import Any, Protocol
 from . import config, policies
 from .models import BusinessRequest, DecisionReceipt, Outcome, VerificationStatus, Workflow
 from .repository import FixtureRepository
-from .tools import SUBMIT_RECOMMENDATION, ToolResult, ToolSession
+from .tools import (
+    GET_ENTITY,
+    GET_POLICY,
+    GET_RELATED_RECORDS,
+    INCOMPLETE_INVESTIGATION,
+    INVALID_ARGUMENTS,
+    INVALID_FINDING,
+    INVALID_POLICY_REFERENCE,
+    MISSING_FINDING,
+    OUTCOME_MISMATCH,
+    POLICY_NOT_RETRIEVED,
+    REQUEST_MISMATCH,
+    SCOPE_DENIED,
+    SUBMIT_RECOMMENDATION,
+    UNKNOWN_TOOL,
+    UNSUPPORTED_ACTION,
+    VALIDATE_REQUEST,
+    VALIDATION_NOT_CURRENT,
+    ToolResult,
+    ToolSession,
+)
 
 # --------------------------------------------------------------------------- #
 # Documented execution limits
@@ -453,7 +473,16 @@ def estimated_cost_usd(usage: UsageAccount, model: str) -> float | None:
 
 @dataclass(frozen=True)
 class ToolCallTrace:
-    """One observed tool invocation. No model chain-of-thought is recorded."""
+    """One observed tool invocation. No model chain-of-thought is recorded.
+
+    ``args`` and ``detail`` are short, explicitly allowlisted summaries of the
+    genuine tool *arguments* and *result* (built by :func:`_trace_args` /
+    :func:`_trace_detail`): only structured identifiers, enums and counts — never
+    raw provider payloads, credentials, arbitrary record fields, or the model's
+    free-text ``summary``/``communication_draft``. This trace is in-session only
+    and is never persisted (the frozen persistence contract stores no per-tool
+    trace), so a run reopened later has no retained arguments/results.
+    """
 
     index: int
     tool: str
@@ -461,6 +490,7 @@ class ToolCallTrace:
     duration_ms: float
     error_code: str | None = None
     detail: str | None = None
+    args: str | None = None
 
 
 class FailureReason(StrEnum):
@@ -716,6 +746,7 @@ class Investigator:
                     duration_ms=duration_ms,
                     error_code=None if result.ok else str(result.content.get("error")),
                     detail=_trace_detail(result),
+                    args=_trace_args(result),
                 )
             )
             results.append(_tool_result_block(block.id, result.content, is_error=result.is_error))
@@ -1006,19 +1037,103 @@ def _already_accepted_error() -> dict[str, Any]:
     }
 
 
+# Maximum length of any single safe summary field. Bounds even approved values so
+# no unexpectedly long value can dominate the trace (defence in depth).
+_TRACE_FIELD_MAX = 80
+
+# Record types the app itself defines (a closed set). A displayed record_type is
+# shown only if it is one of these — never arbitrary model-controlled text.
+_SAFE_RECORD_TYPES = frozenset(
+    {
+        "supplier",
+        "purchase_order",
+        "employee",
+        "software",
+        "invoice_history",
+        "manager_approval",
+        "licence",
+    }
+)
+
+# Fixed, safe human descriptions for every typed tool-error code. Raw error
+# *messages* (which may echo model-controlled input) are NEVER shown; only these
+# fixed strings are. An unmapped code falls back to a generic, safe label.
+_ERROR_DESCRIPTIONS: dict[str, str] = {
+    UNKNOWN_TOOL: "unknown tool (denied)",
+    INVALID_ARGUMENTS: "invalid arguments (rejected)",
+    SCOPE_DENIED: "out-of-scope record (denied)",
+    INCOMPLETE_INVESTIGATION: "incomplete investigation",
+    POLICY_NOT_RETRIEVED: "policy not retrieved",
+    VALIDATION_NOT_CURRENT: "validation not current",
+    REQUEST_MISMATCH: "request mismatch",
+    OUTCOME_MISMATCH: "outcome does not match policy",
+    UNSUPPORTED_ACTION: "unsupported action",
+    INVALID_POLICY_REFERENCE: "invalid policy reference",
+    INVALID_FINDING: "invalid finding",
+    MISSING_FINDING: "unrepresented failed/blocked check",
+}
+_SAFE_ERROR = "tool error"
+
+
+def _clip(value: object) -> str:
+    try:
+        text = str(value)
+    except Exception:  # pragma: no cover - str() on an exotic object
+        return ""
+    return text if len(text) <= _TRACE_FIELD_MAX else text[: _TRACE_FIELD_MAX - 1] + "…"
+
+
+def _trace_args(result: ToolResult) -> str | None:
+    """A safe summary of a tool call's *arguments*, built only from APPROVED values.
+
+    Derived exclusively from a **successfully dispatched** result's own validated,
+    app-approved content — never from the raw model-supplied arguments — so no raw
+    identifier, free-text (``summary``/``severity``/``communication_draft``),
+    payload or credential can ever appear. A rejected/failed call has no argument
+    summary (its result column carries a fixed failure description instead). Total
+    and exception-safe: it never raises, whatever the argument shapes were.
+    """
+    try:
+        if not result.ok:
+            return None
+        content = result.content
+        if result.tool in (GET_ENTITY, GET_RELATED_RECORDS):
+            record_type = content.get("record_type")
+            # Only a known, app-defined record type is shown; never the raw id.
+            return f"record_type={record_type}" if record_type in _SAFE_RECORD_TYPES else None
+        if result.tool == SUBMIT_RECOMMENDATION:
+            # Canonical, policy-derived enum values only (no severity/summary/draft).
+            return (
+                f"outcome={_clip(content.get('allowed_outcome'))}, "
+                f"proposed_action={_clip(content.get('proposed_action'))}"
+            )
+        return None  # get_policy, validate_request: no model-supplied arguments
+    except Exception:  # pragma: no cover - defensive totality
+        return None
+
+
 def _trace_detail(result: ToolResult) -> str | None:
-    """A short, safe trace detail (no raw input echo, no stack trace)."""
-    if result.ok:
-        if result.tool == "get_entity":
-            return f"found={result.content.get('found')}"
-        if result.tool == "get_related_records":
-            return f"count={result.content.get('count')}"
-        if result.tool == "validate_request":
-            return f"allowed_outcome={result.content.get('allowed_outcome')}"
+    """A safe summary of a tool call's *result*. On error, the typed code maps to a
+    fixed description and the raw message is never echoed. Total and exception-safe."""
+    try:
+        if not result.ok:
+            return _ERROR_DESCRIPTIONS.get(result.content.get("error"), _SAFE_ERROR)
+        content = result.content
+        if result.tool == GET_ENTITY:
+            return f"found={bool(content.get('found'))}"
+        if result.tool == GET_RELATED_RECORDS:
+            count = content.get("count")
+            return f"count={count}" if isinstance(count, int) else None
+        if result.tool == GET_POLICY:
+            version = content.get("policy_version")
+            return f"policy_version={_clip(version)}" if version is not None else None
+        if result.tool == VALIDATE_REQUEST:
+            return f"allowed_outcome={_clip(content.get('allowed_outcome'))}"
         if result.tool == SUBMIT_RECOMMENDATION:
             return "accepted"
         return None
-    return str(result.content.get("message"))
+    except Exception:  # pragma: no cover - defensive totality
+        return None
 
 
 def _public_recommendation(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -1077,8 +1192,11 @@ def format_smoke_report(result: InvestigationResult) -> str:
     if result.trace:
         for t in result.trace:
             status = "ok" if t.ok else f"ERROR:{t.error_code}"
-            detail = f" {t.detail}" if t.detail else ""
-            lines.append(f"  {t.index:>2}. {t.tool:<22} {status} {t.duration_ms:.1f}ms{detail}")
+            args = f" ({t.args})" if t.args else ""
+            detail = f" -> {t.detail}" if t.detail else ""
+            lines.append(
+                f"  {t.index:>2}. {t.tool:<22}{args} {status} {t.duration_ms:.1f}ms{detail}"
+            )
     else:
         lines.append("  (none)")
 

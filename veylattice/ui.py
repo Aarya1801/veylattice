@@ -41,7 +41,7 @@ from typing import Any
 
 import streamlit as st
 
-from . import audit, config, policies
+from . import audit, config
 from .agent import (
     InvestigationResult,
     Investigator,
@@ -51,7 +51,6 @@ from .approvals import (
     ACTION_DESCRIPTIONS,
     ApprovalError,
     ReceiptVerificationError,
-    canonical_evidence,
 )
 from .models import (
     CheckStatus,
@@ -60,10 +59,11 @@ from .models import (
     ItEvidence,
     Outcome,
     RequestState,
-    VerificationStatus,
 )
-from .repository import FixtureRepository, ScopeError, open_database
-from .service import InvestigationService, ServiceError
+from .repository import FixtureRepository, open_database
+from .sampling import SampleInvestigator
+from .service import UNKNOWN_MODE, InvestigationService, ServiceError
+from .tools import TOOL_NAMES
 
 # --------------------------------------------------------------------------- #
 # Display vocabulary
@@ -114,18 +114,6 @@ CHECK_STATUS_LABEL: dict[CheckStatus, str] = {
     CheckStatus.BLOCKED: "Blocked",
 }
 
-VERIFICATION_COLOR: dict[VerificationStatus, str] = {
-    VerificationStatus.VERIFIED: "green",
-    VerificationStatus.NEEDS_RECOMMENDATION: "gray",
-    VerificationStatus.REJECTED: "red",
-}
-
-VERIFICATION_LABEL: dict[VerificationStatus, str] = {
-    VerificationStatus.VERIFIED: "Verified",
-    VerificationStatus.NEEDS_RECOMMENDATION: "Needs recommendation",
-    VerificationStatus.REJECTED: "Rejected",
-}
-
 MODE_LABELS = {
     "sample": "Synthetic sample",
     "replay": "Replay",
@@ -140,7 +128,17 @@ MODE_COLOR = {
 # The visual system deliberately consumes Streamlit's native theme variables.
 # This keeps the configured light/dark themes authoritative while allowing the
 # static presentation layer to feel like a cohesive operations workspace. All
-# dynamic values inserted into presentation HTML pass through ``_escape``.
+# dynamic values inserted into presentation HTML pass through ``_escape`` (static
+# HTML) or ``_escape_md`` (values rendered through Markdown).
+#
+# COMPATIBILITY RISK (L1): a few selectors below target Streamlit's internal DOM
+# — ``[data-testid="stHeader"]``/``stSidebar``, ``[data-baseweb="tab"]`` (BaseWeb)
+# and the generated ``st-key-*`` container classes. These are not a public API and
+# can change between Streamlit releases, so the presentation is pinned to a
+# verified Streamlit version (see pyproject/uv.lock; verified on 1.67). Functional
+# behaviour never depends on them — only cosmetics do — so a Streamlit upgrade can
+# at worst degrade styling, never correctness. Re-verify these selectors (and the
+# ``light-dark()`` / ``color-mix()`` CSS used for theming) when bumping Streamlit.
 _LAYOUT_CSS = """
 <style>
 [data-testid="stApp"] {
@@ -405,81 +403,114 @@ def _escape(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+# Markdown-significant inline characters encoded as numeric HTML entities. Unlike
+# backslash-escaping, an entity cannot form a link/image/code-span/emphasis in a
+# Markdown-parsed zone (the parser sees literal ``&#91;`` not ``[``), yet renders
+# as the plain character (entity-decoded) in BOTH a Markdown and a raw-HTML-block
+# zone — with no visible backslash. So it is safe wherever an untrusted value is
+# placed into any ``st.markdown``/``st.caption`` body, inline or inside our HTML.
+_MD_INLINE_ENTITIES = {
+    "[": "&#91;",
+    "]": "&#93;",
+    "(": "&#40;",
+    ")": "&#41;",
+    "`": "&#96;",
+    "!": "&#33;",
+    "*": "&#42;",
+    "_": "&#95;",
+    "~": "&#126;",
+    "|": "&#124;",
+}
+
+
+def _safe_inline(value: Any) -> str:
+    """Neutralise an untrusted value for ANY Markdown/HTML presentation sink (M4).
+
+    HTML-escapes ``< > & " '`` (so no raw HTML tag) *and* entity-encodes every
+    Markdown-significant inline character (so no link, image, code span or
+    emphasis can form), while still rendering as the literal characters with no
+    backslash artefact in either a Markdown or a raw-HTML context.
+    """
+    escaped = html.escape(str(value), quote=True)
+    return "".join(_MD_INLINE_ENTITIES.get(ch, ch) for ch in escaped)
+
+
+def _safe_id(value: Any) -> str:
+    """An untrusted identifier as an inert, monospaced literal (M4).
+
+    Never interpolated into a Markdown backtick code span (a backtick in the
+    value could break out); rendered as a neutralised ``.vl-id`` span instead, so
+    hostile identifiers cannot inject links, images, formatting or HTML.
+    """
+    return f'<span class="vl-id">{_safe_inline(value)}</span>'
+
+
+# Allowlisted, bounded presentation of one observed tool invocation (M2). The
+# frozen spec requires the Execution tab to render "tool names, duration,
+# arguments/results safely rendered"; this DTO is that safe boundary. It copies
+# ONLY the named, non-sensitive observable fields produced by the agent's own
+# allowlisted trace summaries (``_trace_args`` / ``_trace_detail`` in agent.py):
+# structured identifiers, enums and counts. Raw provider payloads, credentials,
+# arbitrary record fields and the model's free-text summary/draft are never
+# included, and every string is length-bounded. This is also the presentation
+# boundary the future v1.2 privacy/replay trace contract aligns with.
+_EXECUTION_DETAIL_MAX = 160
+
+
+def _bounded(value: Any) -> str:
+    text = str(value or "")
+    if len(text) > _EXECUTION_DETAIL_MAX:
+        text = text[: _EXECUTION_DETAIL_MAX - 1] + "…"
+    return text
+
+
+# The model can invoke an unrecognised tool, in which case the trace's tool name
+# is attacker-controlled; only a real tool name is ever displayed, never that raw
+# string. The agent-side summaries guarantee args/result/error_code carry no
+# attacker-controlled text, so this is the only field needing name sanitisation.
+_UNRECOGNISED_TOOL = "(unrecognised tool)"
+
+
+@dataclass(frozen=True)
+class SafeToolEvent:
+    index: int
+    tool: str
+    ok: bool
+    duration_ms: float
+    error_code: str
+    arguments: str
+    result: str
+
+    @classmethod
+    def from_trace(cls, trace: Any) -> SafeToolEvent:
+        name = str(trace.tool)
+        return cls(
+            index=int(trace.index),
+            tool=name if name in TOOL_NAMES else _UNRECOGNISED_TOOL,
+            ok=bool(trace.ok),
+            duration_ms=round(float(trace.duration_ms), 1),
+            error_code=_bounded(trace.error_code),
+            arguments=_bounded(getattr(trace, "args", None)),
+            result=_bounded(trace.detail),
+        )
+
+
 def _icon(name: str) -> str:
     return _ICONS[name]
 
 
 def _chip(label: str, tone: str = "") -> str:
+    # ``tone`` is always a trusted internal token; ``label`` may be an untrusted
+    # record value (e.g. a department), so it is fully neutralised (M4).
     return (
         f'<span class="vl-chip {_escape(tone)}">'
-        f'<span class="vl-chip-dot"></span>{_escape(label)}</span>'
+        f'<span class="vl-chip-dot"></span>{_safe_inline(label)}</span>'
     )
 
 
 # --------------------------------------------------------------------------- #
-# Deterministic sample investigator (no live model)
+# Investigator selection (sample orchestration lives in veylattice.sampling)
 # --------------------------------------------------------------------------- #
-
-
-class SampleInvestigator:
-    """Produces a genuine, authoritative Decision Receipt for a fixture case
-    **without** any model call.
-
-    The structured receipt (checks, evidence, coverage, allowed outcome, version
-    hashes) is the real deterministic policy result, built through the unchanged
-    ``policies.build_receipt`` over the authoritative snapshot and independently
-    verified. Only the free-text ``summary``/``communication_draft`` are
-    illustrative placeholders — they are never presented as live model output, and
-    the execution trace is genuinely empty (there was no tool loop). This backs the
-    documented "synthetic sample" mode so the full review/approve/audit flow can be
-    demonstrated offline and honestly.
-    """
-
-    def __init__(self, repository: FixtureRepository) -> None:
-        self._repo = repository
-
-    def investigate(self, request_id: str, *, run_id: str) -> InvestigationResult:
-        request = self._repo.get_request(request_id)
-        evidence = canonical_evidence(self._repo, request)
-        evaluation = policies.evaluate(request, evidence, self._repo.catalogue)
-        outcome = evaluation.allowed_outcome
-        receipt = policies.build_receipt(
-            request,
-            evidence,
-            self._repo,
-            run_id=run_id,
-            proposed_action=outcome,
-            summary=(
-                "Synthetic sample — illustrative summary. The structured policy "
-                "result below (checks, evidence, outcome and coverage) is the real "
-                "deterministic evaluation for this fixture; this narrative is a "
-                "placeholder and was not written by a live model."
-            ),
-            communication_draft=(
-                "Synthetic sample draft. In a live run the agent would draft a "
-                "message here for human review; it is never sent automatically."
-            ),
-        )
-        return InvestigationResult(
-            request_id=request_id,
-            run_id=run_id,
-            workflow=request.workflow,
-            succeeded=True,
-            model="synthetic-sample (no model call)",
-            receipt=receipt,
-            recommendation={
-                "outcome": outcome.value,
-                "proposed_action": outcome.value,
-            },
-            failure=None,
-            trace=(),
-            model_attempts=0,
-            tool_invocations=0,
-            usage={},
-            estimated_cost_usd=None,
-            estimated_input_tokens_peak=0,
-            elapsed_s=0.0,
-        )
 
 
 class _DisabledInvestigator:
@@ -534,39 +565,51 @@ def _open_runtime_connection(db_path: Path | str):
     return conn
 
 
+_LIVE_KEY_MISSING_REASON = (
+    "Live mode requires ANTHROPIC_API_KEY in the environment or the application .env."
+)
+_REPLAY_EMPTY_REASON = (
+    "Replay mode shows previously captured traces. No sanitised traces are "
+    "bundled yet, so there is nothing to replay."
+)
+
+
+def _select_investigator(
+    mode: str,
+    repository: FixtureRepository,
+    *,
+    model: str,
+    resolve_key=config.resolve_api_key,
+    build_transport=build_live_transport,
+) -> tuple[Any, bool, str]:
+    """Pick the investigator for ``mode`` and report (investigator, enabled, reason).
+
+    Live availability and the live transport's key are both taken from the **one**
+    ``resolve_key`` resolver (H1), so the availability check and transport
+    construction can never disagree. ``resolve_key``/``build_transport`` are
+    injectable for offline tests with fake credentials and a fake transport.
+    """
+    if mode == "sample":
+        return SampleInvestigator(repository), True, ""
+    if mode == "replay":
+        return _DisabledInvestigator(), False, _REPLAY_EMPTY_REASON
+    # live
+    key = resolve_key()
+    if not key:
+        return _DisabledInvestigator(), False, _LIVE_KEY_MISSING_REASON
+    transport = build_transport(key, model=model)
+    return Investigator(transport, repository, model=model), True, ""
+
+
 @st.cache_resource(show_spinner=False)
 def _build_context(mode: str, model: str, db_path_str: str, has_key: bool) -> AppContext:
+    # ``has_key`` participates only in the cache key (so the context rebuilds when
+    # key availability changes); the raw key is never a cache argument. The actual
+    # resolution happens inside ``_select_investigator`` via the one resolver.
     repository = FixtureRepository()
     conn = _open_runtime_connection(db_path_str)
-
-    enabled = True
-    reason = ""
-    live = mode == "live"
-    if mode == "sample":
-        investigator: Any = SampleInvestigator(repository)
-    elif mode == "replay":
-        investigator = _DisabledInvestigator()
-        enabled = False
-        reason = (
-            "Replay mode shows previously captured traces. No sanitised traces are "
-            "bundled yet, so there is nothing to replay."
-        )
-    else:  # live
-        if has_key:
-            key = config.read_env_file().get("ANTHROPIC_API_KEY", "")
-            if key:
-                transport = build_live_transport(key, model=model)
-                investigator = Investigator(transport, repository, model=model)
-            else:
-                investigator = _DisabledInvestigator()
-                enabled = False
-                reason = "Live mode requires ANTHROPIC_API_KEY in the application .env."
-        else:
-            investigator = _DisabledInvestigator()
-            enabled = False
-            reason = "Live mode requires ANTHROPIC_API_KEY in the application .env."
-
-    service = InvestigationService(conn, repository, investigator)
+    investigator, enabled, reason = _select_investigator(mode, repository, model=model)
+    service = InvestigationService(conn, repository, investigator, mode=mode)
     return AppContext(
         service=service,
         repository=repository,
@@ -574,18 +617,20 @@ def _build_context(mode: str, model: str, db_path_str: str, has_key: bool) -> Ap
         model=model,
         investigation_enabled=enabled,
         investigation_disabled_reason=reason,
-        live=live,
+        live=mode == "live",
         lock=threading.Lock(),
     )
 
 
 def _get_context() -> AppContext:
     settings = config.load_settings()
+    # Availability uses the one authoritative resolver (H1), consistent with the
+    # value the transport will use inside ``_select_investigator``.
     return _build_context(
         settings.mode,
         settings.anthropic_model,
         str(settings.db_path),
-        settings.has_api_key,
+        config.api_key_available(),
     )
 
 
@@ -638,11 +683,8 @@ def _pop_flash() -> None:
 
 
 def _display_evidence(ctx: AppContext, request_id: str) -> FinanceEvidence | ItEvidence | None:
-    """Scoped typed evidence for display only (immutable fixtures, deterministic)."""
-    try:
-        return ctx.repository.collect_case_evidence(request_id)
-    except (ScopeError, ServiceError, ValueError):
-        return None
+    """Scoped typed evidence for display only, via the narrow service accessor."""
+    return ctx.service.case_evidence(request_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -726,7 +768,7 @@ def _render_requests(ctx: AppContext) -> None:
     )
     _mode_banner(ctx)
 
-    requests = ctx.repository.list_requests()
+    requests = ctx.service.list_requests()
     states = {r.request_id: ctx.service.request_state(r.request_id) for r in requests}
 
     # Actual counts per state.
@@ -821,11 +863,11 @@ def _render_requests(ctx: AppContext) -> None:
                     [2.3, 6, 2, 1.7, 1.65, 1.05], vertical_alignment="center"
                 )
                 id_col.markdown(
-                    f'<span class="vl-id">{_escape(request.request_id)}</span>',
+                    f'<span class="vl-id">{_safe_inline(request.request_id)}</span>',
                     unsafe_allow_html=True,
                 )
                 subject_col.markdown(
-                    f'<span class="vl-subject">{_escape(request.subject)}</span>',
+                    f'<span class="vl-subject">{_safe_inline(request.subject)}</span>',
                     unsafe_allow_html=True,
                 )
                 dept_col.markdown(
@@ -866,7 +908,7 @@ def _render_requests(ctx: AppContext) -> None:
 
 def _render_case_workspace(ctx: AppContext, request_id: str) -> None:
     try:
-        request = ctx.repository.get_request(request_id)
+        request = ctx.service.get_request(request_id)
     except Exception:
         st.session_state.pop("selected_request", None)
         st.rerun()
@@ -888,7 +930,7 @@ def _render_case_workspace(ctx: AppContext, request_id: str) -> None:
         st.session_state.pop("selected_request", None)
         st.rerun()
     crumb_col.markdown(
-        f'<span class="vl-cell">Requests &nbsp;/&nbsp; {_escape(request_id)}</span>',
+        f'<span class="vl-cell">Requests &nbsp;/&nbsp; {_safe_inline(request_id)}</span>',
         unsafe_allow_html=True,
     )
 
@@ -920,9 +962,9 @@ def _render_case_workspace(ctx: AppContext, request_id: str) -> None:
           <div class="vl-case-main">
             <div class="vl-case-icon">{_icon("document")}</div>
             <div>
-              <div class="vl-case-id">{_escape(request_id)}</div>
-              <div class="vl-case-subject">{_escape(request.subject)}</div>
-              <div class="vl-case-meta">{_escape(request.department)} &nbsp;&middot;&nbsp; {_escape(request.workflow.value)} workflow</div>
+              <div class="vl-case-id">{_safe_inline(request_id)}</div>
+              <div class="vl-case-subject">{_safe_inline(request.subject)}</div>
+              <div class="vl-case-meta">{_safe_inline(request.department)} &nbsp;&middot;&nbsp; {_escape(request.workflow.value)} workflow</div>
             </div>
           </div>
           <div>{_chip(REQUEST_STATE_LABELS[state], state_tone)} {_chip(request.department, workflow_tone)}</div>
@@ -966,7 +1008,7 @@ def _render_investigate_controls(ctx: AppContext, request_id: str, state: Reques
         )
         last = _last_failure_reason(ctx, request_id)
         if last:
-            st.caption(f"Last failure: `{last}`")
+            st.caption(f"Last failure: {_safe_id(last)}", unsafe_allow_html=True)
         label = "Retry investigation"
     else:
         st.write("This request has not been investigated yet.")
@@ -1046,16 +1088,24 @@ def _render_receipt(
     receipt: DecisionReceipt,
     result: InvestigationResult | None,
 ) -> None:
+    # Run provenance is the *run's own* recorded mode, not the app's current mode
+    # (H2); legacy runs report "unknown" and are never relabelled. Verification is
+    # re-checked live against the authoritative evidence before we ever show
+    # "Verified" (M1).
+    provenance = ctx.service.run_provenance(receipt.run_id) if receipt.run_id else UNKNOWN_MODE
+    verified = ctx.service.verify_current_receipt(request_id)
+
     with st.container(key="receipt_recommendation"):
         rcol, mcol = st.columns([2.35, 1], vertical_alignment="center")
         with rcol:
+            # Model-written prose is rendered as inert literal text (M4).
             st.markdown(
                 f"""
                 <div class="vl-recommendation">
                   <div class="vl-recommendation-label">Recommendation</div>
                   <div class="vl-recommendation-title">{_escape(OUTCOME_LABELS[receipt.allowed_outcome])}</div>
                   <div class="vl-recommendation-code">{_escape(receipt.allowed_outcome.value)}</div>
-                  <div class="vl-recommendation-copy">{_escape(receipt.summary or "No narrative summary provided.")}</div>
+                  <div class="vl-recommendation-copy">{_safe_inline(receipt.summary or "No narrative summary provided.")}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1069,18 +1119,27 @@ def _render_receipt(
             match_tone = (
                 "success" if receipt.proposed_action == receipt.allowed_outcome else "danger"
             )
-            mode_chip = _chip("Synthetic sample") if ctx.mode == "sample" else ""
+            verified_chip = (
+                _chip("Verified", "success") if verified else _chip("Unverified", "danger")
+            )
+            prov_label = MODE_LABELS.get(provenance, "Unknown provenance")
+            prov_chip = _chip(prov_label, "info" if provenance != "live" else "success")
             st.markdown(
                 f"""
                 <div class="vl-recommendation-meta">
-                  {_chip(VERIFICATION_LABEL[receipt.verification_status], "success")}
-                  {mode_chip}
+                  {verified_chip}
+                  {prov_chip}
                 </div>
                 <div class="vl-section-copy" style="text-align:right;margin-top:.65rem">Proposed action</div>
                 <div style="text-align:right;margin-top:.3rem">{_chip(proposed, match_tone)}</div>
                 """,
                 unsafe_allow_html=True,
             )
+            if not verified:
+                st.caption(
+                    "This persisted receipt did not re-verify against the authoritative "
+                    "evidence and is not shown as verified."
+                )
 
         if state == RequestState.AWAITING_REVIEW:
             _render_review_controls(ctx, request_id, receipt)
@@ -1093,7 +1152,7 @@ def _render_receipt(
     with evidence_tab:
         _render_receipt_evidence(ctx, request_id, receipt)
     with execution:
-        _render_receipt_execution(ctx, request_id, receipt, result)
+        _render_receipt_execution(ctx, request_id, receipt, result, provenance)
 
 
 def _render_receipt_overview(ctx: AppContext, receipt: DecisionReceipt) -> None:
@@ -1119,8 +1178,8 @@ def _render_receipt_overview(ctx: AppContext, receipt: DecisionReceipt) -> None:
                 "<tr>"
                 f"<td>{_escape(check.label)}<div class='vl-mini-label'>{_escape(check.check_id)}</div></td>"
                 f"<td><span class='vl-status {_escape(status_class)}'>{_escape(CHECK_STATUS_LABEL[check.status])}</span></td>"
-                f"<td>{_escape(observed)}</td><td>{_escape(expected)}</td>"
-                f"<td>{_escape(refs)}</td></tr>"
+                f"<td>{_safe_inline(observed)}</td><td>{_safe_inline(expected)}</td>"
+                f"<td>{_safe_inline(refs)}</td></tr>"
             )
         st.markdown(
             """
@@ -1161,7 +1220,9 @@ def _render_receipt_overview(ctx: AppContext, receipt: DecisionReceipt) -> None:
 
         with st.container(border=True):
             st.markdown("**AI summary** · reviewable content")
-            st.write(receipt.summary or "No summary provided.")
+            # Model prose is rendered as literal text (never interpreted as
+            # Markdown/HTML), so hostile links/images/formatting cannot fire (M4).
+            st.text(receipt.summary or "No summary provided.")
 
         with st.container(border=True):
             st.markdown("**AI draft** · review before any simulated send")
@@ -1175,11 +1236,14 @@ def _render_receipt_overview(ctx: AppContext, receipt: DecisionReceipt) -> None:
             st.caption("Never sent automatically.")
 
         with st.expander("Provenance & versions", expanded=False):
-            st.caption(f"Run ID: `{receipt.run_id or '—'}`")
-            st.caption(f"Fixture version: `{receipt.fixture_version}`")
+            st.caption(f"Run ID: {_safe_id(receipt.run_id or '—')}", unsafe_allow_html=True)
             st.caption(
-                f"Policy content hash: `{receipt.policy_content_hash}` · "
-                f"semantic version: `{receipt.policy_version}`"
+                f"Fixture version: {_safe_id(receipt.fixture_version)}", unsafe_allow_html=True
+            )
+            st.caption(
+                f"Policy content hash: {_safe_id(receipt.policy_content_hash)} · "
+                f"semantic version: {_safe_id(receipt.policy_version)}",
+                unsafe_allow_html=True,
             )
             if receipt.audit_event_ids:
                 st.caption(
@@ -1189,7 +1253,7 @@ def _render_receipt_overview(ctx: AppContext, receipt: DecisionReceipt) -> None:
 
 def _render_key_details(ctx: AppContext, receipt: DecisionReceipt) -> None:
     """Render trusted, deterministic case facts as a compact desktop summary."""
-    request = ctx.repository.get_request(receipt.request_id)
+    request = ctx.service.get_request(receipt.request_id)
     evidence = _display_evidence(ctx, receipt.request_id)
     details: list[tuple[str, str]] = []
     if (
@@ -1228,7 +1292,7 @@ def _render_key_details(ctx: AppContext, receipt: DecisionReceipt) -> None:
         return
     detail_html = "".join(
         f'<div class="vl-mini-stat"><div class="vl-mini-label">{_escape(label)}</div>'
-        f'<div class="vl-mini-value">{_escape(value)}</div></div>'
+        f'<div class="vl-mini-value">{_safe_inline(value)}</div></div>'
         for label, value in details
     )
     st.markdown(
@@ -1273,10 +1337,10 @@ def _render_receipt_evidence(ctx: AppContext, request_id: str, receipt: Decision
         }.get(entry.status.value, "")
         ledger_rows.append(
             "<tr>"
-            f"<td>{_escape(entry.record_type)}</td>"
-            f"<td><span class='vl-id'>{_escape(entry.record_id or '—')}</span></td>"
+            f"<td>{_safe_inline(entry.record_type)}</td>"
+            f"<td><span class='vl-id'>{_safe_inline(entry.record_id or '—')}</span></td>"
             f"<td><span class='vl-status {_escape(tone)}'>{_escape(entry.status.value)}</span></td>"
-            f"<td>{_escape(entry.source)}</td><td>{_escape(entry.detail or '—')}</td></tr>"
+            f"<td>{_escape(entry.source)}</td><td>{_safe_inline(entry.detail or '—')}</td></tr>"
         )
     st.markdown(
         """
@@ -1300,7 +1364,10 @@ def _render_finance_records(evidence: FinanceEvidence) -> None:
         st.caption("Supplier")
         if evidence.supplier is not None:
             s = evidence.supplier
-            st.markdown(f"**{s.name}** · `{s.supplier_id}`")
+            st.markdown(
+                f"**{_safe_inline(s.name)}** · {_safe_id(s.supplier_id)}",
+                unsafe_allow_html=True,
+            )
             st.badge(s.status, color="green" if s.status == "active" else "red")
         else:
             st.markdown(":red[Not found]")
@@ -1308,8 +1375,12 @@ def _render_finance_records(evidence: FinanceEvidence) -> None:
         st.caption("Purchase order")
         if evidence.purchase_order is not None:
             po = evidence.purchase_order
-            st.markdown(f"**`{po.purchase_order_id}`**")
-            st.caption(f"Supplier `{po.supplier_id}` · {po.amount_minor / 100:,.2f} {po.currency}")
+            st.markdown(f"**{_safe_id(po.purchase_order_id)}**", unsafe_allow_html=True)
+            st.caption(
+                f"Supplier {_safe_id(po.supplier_id)} · "
+                f"{po.amount_minor / 100:,.2f} {_safe_inline(po.currency)}",
+                unsafe_allow_html=True,
+            )
         else:
             st.markdown(":orange[No purchase order]")
 
@@ -1339,21 +1410,32 @@ def _render_it_records(evidence: ItEvidence) -> None:
         st.caption("Employee")
         if evidence.employee is not None:
             e = evidence.employee
-            st.markdown(f"**{e.name}** · `{e.employee_id}`")
+            st.markdown(
+                f"**{_safe_inline(e.name)}** · {_safe_id(e.employee_id)}",
+                unsafe_allow_html=True,
+            )
             st.badge(e.status, color="green" if e.status == "active" else "red")
-            st.caption(f"Role: {e.role} · Manager: `{e.manager_id or '—'}`")
+            st.caption(
+                f"Role: {_safe_inline(e.role)} · Manager: {_safe_id(e.manager_id or '—')}",
+                unsafe_allow_html=True,
+            )
         else:
             st.markdown(":red[Not found]")
     with scol:
         st.caption("Software")
         if evidence.software is not None:
             sw = evidence.software
-            st.markdown(f"**{sw.name}** · `{sw.software_id}`")
+            st.markdown(
+                f"**{_safe_inline(sw.name)}** · {_safe_id(sw.software_id)}",
+                unsafe_allow_html=True,
+            )
             st.badge(
                 "approved" if sw.approved else "not approved",
                 color="green" if sw.approved else "red",
             )
-            st.caption("Eligible roles: " + (", ".join(sw.eligible_roles) or "—"))
+            st.caption(
+                "Eligible roles: " + (", ".join(_safe_inline(r) for r in sw.eligible_roles) or "—")
+            )
         else:
             st.markdown(":red[Not found]")
 
@@ -1392,19 +1474,30 @@ def _render_receipt_execution(
     request_id: str,
     receipt: DecisionReceipt,
     result: InvestigationResult | None,
+    provenance: str,
 ) -> None:
-    if ctx.mode == "sample":
+    # Render by the run's own provenance, not the app's current mode (H2).
+    if provenance == "sample":
         st.info(
-            "Synthetic sample — no live tool activity. Execution traces and usage are "
+            "Synthetic sample run — no live tool activity. Execution traces and usage are "
             "recorded only for live or replay runs.",
             icon=":material/science:",
         )
         return
+    if provenance == UNKNOWN_MODE:
+        st.caption(
+            "This run's mode was not recorded (a legacy run), so its provenance is shown "
+            "as unknown and not assumed. Summary facts from the audit trail:"
+        )
+        _render_execution_from_audit(ctx, request_id, receipt)
+        return
 
     if result is None:
         st.caption(
-            "Detailed execution trace and usage are held in-session only and are not "
-            "retained across a restart. Summary facts from the audit trail:"
+            "Per-tool arguments and results for this run are **unavailable** — the detailed "
+            "execution trace is held in-session only and is not retained across a restart "
+            "(the audit trail does not store per-tool activity). It is not reconstructed. "
+            "The persisted summary facts from the audit trail are shown below."
         )
         _render_execution_from_audit(ctx, request_id, receipt)
         return
@@ -1416,7 +1509,10 @@ def _render_receipt_execution(
     mcols[2].metric("Elapsed", f"{result.elapsed_s:.1f}s")
     cost = result.estimated_cost_usd
     mcols[3].metric("Est. cost (USD)", f"${cost:.4f}" if cost is not None else "unknown")
-    st.caption(f"Model: `{result.model}` · estimated cost only (not billing-grade).")
+    st.caption(
+        f"Model: {_safe_id(result.model)} · estimated cost only (not billing-grade).",
+        unsafe_allow_html=True,
+    )
 
     usage = result.usage or {}
     ucols = st.columns(4)
@@ -1426,19 +1522,27 @@ def _render_receipt_execution(
     ucols[3].metric("Peak est. input", result.estimated_input_tokens_peak)
 
     st.write("")
-    st.caption("Tool activity (ordered; no model chain-of-thought is recorded)")
+    st.caption(
+        "Tool activity (ordered). Arguments and results are safe, allowlisted summaries — "
+        "identifiers, enums and counts only; raw payloads, credentials, record fields and "
+        "the model's free-text summary/draft are never shown, and no chain-of-thought is "
+        "recorded. This per-tool detail is in-session only and is not retained across a "
+        "restart."
+    )
     if result.trace:
+        events = [SafeToolEvent.from_trace(t) for t in result.trace]
         st.dataframe(
             [
                 {
-                    "#": t.index,
-                    "Tool": t.tool,
-                    "Result": "ok" if t.ok else "error",
-                    "Duration (ms)": round(t.duration_ms, 1),
-                    "Error code": t.error_code or "",
-                    "Detail": t.detail or "",
+                    "#": e.index,
+                    "Tool": e.tool,
+                    "Arguments": e.arguments,
+                    "Result": e.result,
+                    "Status": "ok" if e.ok else "error",
+                    "Duration (ms)": e.duration_ms,
+                    "Error code": e.error_code,
                 }
-                for t in result.trace
+                for e in events
             ],
             hide_index=True,
             width="stretch",
@@ -1461,6 +1565,7 @@ def _render_execution_from_audit(
                 "Elapsed", f"{elapsed:.1f}s" if isinstance(elapsed, int | float) else "—"
             )
             cols[2].metric("Outcome", detail.get("outcome", "—"))
+            st.caption("Per-tool arguments and results: unavailable (not retained for this run).")
             return
     st.caption("No execution summary is available in the audit trail.")
 
@@ -1585,13 +1690,25 @@ def _render_audit(ctx: AppContext) -> None:
     )
     _mode_banner(ctx)
 
-    requests = ctx.repository.list_requests()
+    requests = ctx.service.list_requests()
     options = ["All cases", *[r.request_id for r in requests]]
-    fcol, count_col = st.columns([2, 3], vertical_alignment="bottom")
+    fcol, rcol, count_col = st.columns([2, 2, 2], vertical_alignment="bottom")
     case = fcol.selectbox("Case", options, key="audit_case")
     request_id = None if case == "All cases" else case
 
-    events = ctx.service.audit_trail(request_id=request_id)
+    # Run-level filtering (M2): the distinct runs present for the selected scope.
+    scoped = ctx.service.audit_trail(request_id=request_id)
+    run_ids = [rid for rid in dict.fromkeys(e.run_id for e in scoped) if rid]
+    run_options = ["All runs", *run_ids]
+    run_choice = rcol.selectbox(
+        "Run",
+        run_options,
+        format_func=lambda rid: rid if rid == "All runs" else rid[:12],
+        key="audit_run",
+    )
+    run_id = None if run_choice == "All runs" else run_choice
+
+    events = ctx.service.audit_trail(request_id=request_id, run_id=run_id)
     count_col.markdown(
         f'<div class="vl-count" style="padding-bottom:.75rem">{len(events)} recorded event(s)</div>',
         unsafe_allow_html=True,
@@ -1631,7 +1748,7 @@ def _render_audit(ctx: AppContext) -> None:
                 <div class="vl-audit-event">
                   <div class="vl-audit-icon">{_escape(event.id)}</div>
                   <div><div class="vl-audit-title">{_escape(label)}</div>
-                  <div class="vl-audit-detail">Case {_escape(event.request_id)} &middot; Run {_escape(run)}<br>{_escape(summary)}</div></div>
+                  <div class="vl-audit-detail">Case {_safe_inline(event.request_id)} &middot; Run {_safe_inline(run)}<br>{_safe_inline(summary)}</div></div>
                   <div class="vl-audit-time">{_escape(event.created_at)} UTC</div>
                 </div>
                 """,

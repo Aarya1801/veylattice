@@ -351,9 +351,30 @@ def test_success_records_trace_and_usage(repo: FixtureRepository) -> None:
     assert result.usage["input_tokens"] == 100 * result.model_attempts
     assert result.usage["output_tokens"] == 20 * result.model_attempts
     assert result.estimated_cost_usd is not None and result.estimated_cost_usd > 0
-    # No chain-of-thought is stored: trace entries are tool observations only.
+    # No chain-of-thought is stored: trace entries are tool observations only,
+    # with bounded, allowlisted argument/result summaries (no payloads/prose).
     for entry in result.trace:
-        assert set(vars(entry)) == {"index", "tool", "ok", "duration_ms", "error_code", "detail"}
+        assert set(vars(entry)) == {
+            "index",
+            "tool",
+            "ok",
+            "duration_ms",
+            "error_code",
+            "detail",
+            "args",
+        }
+
+    # Safe argument summaries come only from approved result content (M2): the
+    # get_entity summary shows the approved record_type and NEVER the raw id.
+    entity_calls = [t for t in result.trace if t.tool == "get_entity"]
+    assert entity_calls and all(t.args and t.args.startswith("record_type=") for t in entity_calls)
+    assert all("record_id" not in (t.args or "") for t in entity_calls)
+    # submit_recommendation's argument summary exposes canonical enums only —
+    # never the model's free-text summary, communication_draft or severity.
+    submit = next(t for t in result.trace if t.tool == "submit_recommendation")
+    assert "outcome=" in submit.args and "proposed_action=" in submit.args
+    assert "summary" not in submit.args and "draft" not in submit.args
+    assert "severity" not in submit.args
 
 
 def test_evidence_provenance_from_observed_ledger(repo: FixtureRepository) -> None:
@@ -460,6 +481,75 @@ def test_invalid_arguments_are_typed_error_and_recoverable(repo: FixtureReposito
     assert result.succeeded
     bad = [t for t in result.trace if t.tool == "get_entity" and not t.ok]
     assert bad and bad[0].error_code == "invalid_arguments"
+
+
+def test_malformed_submit_findings_does_not_crash_trace_and_retry_succeeds(
+    repo: FixtureRepository,
+) -> None:
+    # Reproduces the reported M2 regression: a submit with ``findings: 7`` (a
+    # scalar, not a list) used to raise TypeError while building the trace
+    # summary (``len(7)``), escaping the investigation. The trace is now built
+    # only from the dispatched result, so the malformed call is rejected safely
+    # and the model's retry succeeds.
+    def mutate(args: dict, attempt: int) -> dict | None:
+        if attempt == 0:
+            bad = dict(args)
+            bad["findings"] = 7  # malformed scalar
+            return bad
+        return None  # correct, derived args on retry
+
+    request = repo.get_request("IT-001")
+    transport = CallableTransport(Reactive(request, submit_mutator=mutate))
+    result = _investigator(repo, transport).investigate("IT-001")
+
+    assert result.succeeded, result.failure  # no crash; recovered on retry
+    submits = [t for t in result.trace if t.tool == "submit_recommendation"]
+    assert len(submits) >= 2
+    rejected = submits[0]
+    assert rejected.ok is False
+    assert rejected.error_code == "invalid_arguments"
+    # Fixed safe description; the malformed value is never echoed; no arg summary.
+    assert rejected.detail == "invalid arguments (rejected)"
+    assert rejected.args is None
+    assert "7" not in (rejected.detail or "")
+    assert submits[-1].ok is True
+
+
+def test_hostile_tool_and_scope_leak_no_attacker_text_in_trace(
+    repo: FixtureRepository,
+) -> None:
+    # An unknown tool with a sensitive name/args, and an out-of-scope get_entity
+    # with a sensitive identifier: neither the tool-error message nor the raw
+    # identifier may appear in the safe trace summaries (M2 corrective review).
+    from veylattice.ui import SafeToolEvent
+
+    secret = "SENSITIVE-`[x](http://evil)`"
+    request = repo.get_request("FIN-001")
+    prefix = [
+        _tool_use("exfiltrate-`secrets`", {"q": secret}),  # unknown tool
+        _tool_use("get_entity", {"record_type": "supplier", "record_id": secret}),  # scope denied
+    ]
+    result = _investigator(repo, CallableTransport(Reactive(request, prefix=prefix))).investigate(
+        "FIN-001"
+    )
+    assert result.succeeded
+
+    # No attacker-controlled text in the safe summary fields of ANY trace entry.
+    for t in result.trace:
+        for field in (t.args or "", t.detail or ""):
+            assert "SENSITIVE" not in field
+            assert "evil" not in field
+            assert "secrets" not in field
+
+    unknown = next(t for t in result.trace if not t.ok and t.error_code == "unknown_tool")
+    assert unknown.detail == "unknown tool (denied)" and unknown.args is None
+    scope = next(t for t in result.trace if t.error_code == "scope_denied")
+    assert scope.detail == "out-of-scope record (denied)" and scope.args is None
+
+    # The attacker-controlled tool name is sanitised at the presentation boundary.
+    displayed = SafeToolEvent.from_trace(unknown)
+    assert displayed.tool == "(unrecognised tool)"
+    assert "secrets" not in displayed.tool
 
 
 # --------------------------------------------------------------------------- #

@@ -1,5 +1,75 @@
 # Changelog
 ## Unreleased
+### Phase 5 — independent-review corrections (2026-12-03)
+Independent Codex review of the Phase 5 UI (`41f1df4..d266539`) returned **FAIL** (2 high, 5
+medium, 1 low). All eight findings were corrected under owner authorisation. The accepted
+visual baseline, backend state machine, receipt/approval guarantees and synthetic/live/replay
+distinctions are unchanged; **no schema migration** (existing databases open unchanged); no
+new dependency; no live/paid API call; no credential inspection; no commit/push; no frozen
+v1.1 document modified. Full record: `docs/reviews/PHASE_5.md`; summary in
+`docs/HANDOVER.md` §3b–§3c.
+
+- **H1 — credential resolution.** One authoritative resolver `config.resolve_api_key()` /
+  `config.api_key_available()` with documented precedence (process environment over `.env`)
+  now drives **both** live-availability and transport construction, so they can no longer
+  disagree. Added a `VEYLATTICE_ENV_FILE` override so tests isolate the `.env` source. The raw
+  key is never logged, echoed or stored.
+- **H2 — run provenance.** Each run's mode is persisted immutably in the append-only
+  `investigation_started` audit event (`{"run_id","mode"}`) — no schema change. New
+  `InvestigationService.run_provenance(run_id)`; the receipt mode chip and execution tab now
+  render by the run's own mode, not the app's current mode. Legacy runs without a recorded
+  mode read `unknown` and are never relabelled.
+- **M1 — receipt verification.** New `InvestigationService.verify_current_receipt()`
+  re-verifies the persisted receipt against authoritative evidence (reusing
+  `approvals.verify_persisted_receipt` + the independent digest) before the UI shows
+  "Verified"; otherwise it shows "Unverified". Display-only — approval-time re-verification is
+  unchanged and still refuses tampered receipts.
+- **M2 — safe and exception-safe execution traces.** Added run-level filtering to the Audit
+  view. The Execution tab renders **safe argument and result summaries built only from a
+  successfully dispatched `ToolResult`'s approved content** — never from raw model arguments.
+  Raw record identifiers are omitted; typed error codes map to **fixed descriptions**
+  (`_ERROR_DESCRIPTIONS`) so a raw error message can never echo model input; a rejected call
+  has no argument summary; `submit_recommendation` shows only the canonical policy-derived
+  `outcome`/`proposed_action` enums (never `severity`/`summary`/`communication_draft`);
+  `get_entity`/`get_related_records` show only a known `record_type`. `_trace_args`/
+  `_trace_detail` are **total and exception-safe** — this removes the `TypeError` that a
+  malformed `submit_recommendation` with `findings: 7` used to raise while building the trace.
+  An unrecognised (model-controlled) tool name is sanitised to `(unrecognised tool)` at the
+  `SafeToolEvent` boundary. `invalid_arguments` responses and the model retry path are
+  unchanged. **No persistence/trace-contract change**; reopened/historical runs are honestly
+  labelled *"unavailable (not retained)"*; sample mode keeps an empty trace. *(Second
+  corrective round, 2026-12-03, after an independent review reproduced sensitive-text
+  disclosure and the `findings: 7` crash.)*
+- **M3 — service boundary.** `SampleInvestigator` moved to a new backend module
+  `veylattice/sampling.py`; added narrow service read accessors (`list_requests`,
+  `get_request`, `case_evidence`) so the UI no longer orchestrates investigations or imports
+  `policies`/`canonical_evidence` directly.
+- **M4 — untrusted identifiers in Markdown.** Untrusted identifiers (supplier, purchase-order,
+  employee, manager, software) are no longer interpolated into Markdown backtick code spans
+  (which a backtick could break out of). A codebase-wide sweep found other untrusted values
+  (request subject, department, record identifiers, check observed/expected/reference cells,
+  key-detail values, audit summary) placed into Markdown sinks via HTML-only escaping. All now
+  pass through one neutraliser `_safe_inline` (HTML-escape `< > & " '` **and** numeric-entity-
+  encode every Markdown-significant inline character), with `_safe_id` wrapping identifiers in a
+  neutralised monospaced `.vl-id` span — inert in both Markdown and raw-HTML zones with no
+  backslash artefacts, preserving the accepted design. Model prose stays literal `st.text`; the
+  draft stays a disabled text area. The backslash-based `_escape_md` was removed. *(Second
+  corrective round, 2026-12-03.)*
+- **M5 — theme default.** Dark is the default theme (owner-approved deviation from frozen
+  v1.1), with the native user-selectable light theme retained. Recorded as a narrow deviation
+  in `docs/reviews/PHASE_5.md` and `docs/HANDOVER.md` §3c; the frozen specification is not
+  modified.
+- **L1 — CSS compatibility.** Documented the pinned-Streamlit internal-selector risk above
+  `_LAYOUT_CSS` (functional behaviour never depends on those selectors). No redesign.
+- **Tests.** Targeted regression tests per finding (`tests/test_phase5_review.py`), plus
+  `tests/test_agent.py` with M2 adversarial reproductions (the `findings: 7` crash+retry and a
+  hostile-tool/out-of-scope no-leak case) and M4 actual-rendering-path tests driving the record
+  panels with hostile identifiers (backticks, Markdown links, remote images, HTML); the 330
+  pre-existing tests are preserved. `uv run pytest` = **357 passed**; Ruff lint and format
+  clean. Changed: `veylattice/{agent,config,service,ui}.py`, new `veylattice/sampling.py`,
+  `tests/{test_phase5_review,test_agent,test_ui}.py`, `.streamlit/config.toml` (comment),
+  `docs/reviews/PHASE_5.md`, `docs/HANDOVER.md`.
+
 ### Phase 5 — Typography, navigation and QA refinement + privacy documentation (owner-accepted)
 A focused, owner-authorised refinement on top of the **accepted visual baseline**
 (`9af1142`). Codex's unfinished tracked typography changes were first backed up to a

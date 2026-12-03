@@ -67,6 +67,9 @@ def db_path(tmp_path: Path) -> Path:
 def _make_app(monkeypatch, db_path: Path, *, mode: str = "sample", api_key: bool = False):
     monkeypatch.setenv("VEYLATTICE_MODE", mode)
     monkeypatch.setenv("VEYLATTICE_DB_PATH", str(db_path))
+    # Isolate the .env source so the credential resolver (H1) never picks up the
+    # developer's real .env during tests; "no key" then truly means no key.
+    monkeypatch.setenv("VEYLATTICE_ENV_FILE", str(db_path.parent / "absent.env"))
     if api_key:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "unit-test-not-a-real-key")
     else:

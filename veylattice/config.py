@@ -83,10 +83,50 @@ def read_env_file(path: Path | str | None = None) -> dict[str, str]:
     """
     from dotenv import dotenv_values
 
-    target = Path(path) if path is not None else (find_repo_root() / ".env")
+    if path is not None:
+        target = Path(path)
+    else:
+        # ``VEYLATTICE_ENV_FILE`` overrides the .env location (tests point it at an
+        # isolated path so the real .env never leaks into a test); default repo .env.
+        override = os.environ.get("VEYLATTICE_ENV_FILE")
+        target = Path(override) if override else (find_repo_root() / ".env")
     if not target.is_file():
         return {}
     return {key: value for key, value in dotenv_values(target).items() if value is not None}
+
+
+def resolve_api_key(
+    environ: dict[str, str] | None = None,
+    *,
+    env_file_path: Path | str | None = None,
+) -> str | None:
+    """Resolve the Anthropic API key through one authoritative mechanism.
+
+    Documented precedence: the **process environment** takes priority over the
+    application-local ``.env`` file. Returns the key string, or ``None`` when no
+    non-empty key is configured in either source.
+
+    This is the single resolver used by *both* the live-availability check and
+    live-transport construction, so the two can never disagree (H1). The key is
+    never logged, echoed, or stored in :class:`Settings`; callers pass it straight
+    to the SDK transport.
+    """
+    env = os.environ if environ is None else environ
+    env_key = env.get("ANTHROPIC_API_KEY")
+    if env_key:
+        return env_key
+    file_key = read_env_file(env_file_path).get("ANTHROPIC_API_KEY")
+    return file_key or None
+
+
+def api_key_available(
+    environ: dict[str, str] | None = None,
+    *,
+    env_file_path: Path | str | None = None,
+) -> bool:
+    """Whether a live API key is resolvable, via the one :func:`resolve_api_key`
+    mechanism (so availability always matches what the transport would use)."""
+    return resolve_api_key(environ, env_file_path=env_file_path) is not None
 
 
 def content_hash(parts: Iterable[tuple[str, bytes]]) -> str:
