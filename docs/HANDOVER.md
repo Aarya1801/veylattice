@@ -84,8 +84,12 @@ Non-negotiables:
     (ACCEPTED).** All eight findings independently resolved; **252 tests passed**; all
     eight canonical scenarios passed; all quality gates passed; no material regressions.
     **The offline engineering review of Phase 3 is accepted.** `uv run pytest` = **252
-    passed**. See `docs/reviews/PHASE_3.md`. **Phase 3 final acceptance remains pending
-    live verification** (owner-authorised paid smoke test; no live call made yet).
+    passed**. See `docs/reviews/PHASE_3.md`. **Phase 3 live verification was subsequently
+    satisfied by a successful owner-authorised single-case live smoke** (see §3a below):
+    IT-001, run `ca97fd242eff409491defafaed63d966`, `SUCCEEDED`, `route_to_fulfilment`,
+    receipt **verified**, 5/5 checks, 3 model attempts / 7 tool invocations, 6.474 s, est.
+    USD 0.001763. This is a **single-case smoke**, distinct from the **outstanding full
+    eight-case live evaluation** (Phase 6 / 6B), which has not been run.
 - **Phase 3C (API integration readiness) — IMPLEMENTED (review corrections applied,
   not committed).** Offline readiness only; **no live/paid call has been made.** SDK/
   model compatibility is now verified offline against `anthropic` 2.14.0 and
@@ -97,13 +101,14 @@ Non-negotiables:
   `uv run python -m veylattice.agent --case <ID> --confirm-live`). `AnthropicTransport`
   is now exercised offline via a fake client. `tests/test_agent.py` (+18). `uv run pytest`
   = **212 passed**; Ruff lint/format, `uv lock --check`, `uv sync --locked` and
-  `git diff --check` all clean. **Stopped at the Phase 3C readiness checkpoint; the
-  live smoke test is NOT executed and awaits explicit owner authorisation.**
-- **Remaining before a live claim:** the owner must run the one-case smoke test with
-  purchased credits (model id `claude-haiku-5-5` and SDK compatibility confirmed; the
-  `AnthropicTransport` request/usage mapping and `thinking` disable remain unexercised
-  against a real endpoint until then). The live evaluation batch preflight/caps (8
-  cases, 10 attempts/case) belong to the Phase 6 evaluation runner.
+  `git diff --check` all clean. This was the offline readiness checkpoint; the
+  owner-authorised single-case live smoke was **subsequently executed successfully** — see
+  §3a (IT-001, run `ca97fd242eff409491defafaed63d966`, `route_to_fulfilment`, verified).
+- **Live status:** the one-case smoke **has been run** (§3a), exercising the
+  `AnthropicTransport` request/usage mapping and `thinking` disable against the real endpoint
+  on `claude-haiku-5-5`. **Still outstanding:** the full **eight-case live evaluation** with
+  its batch preflight/caps (8 cases, 10 attempts/case), which belongs to the Phase 6
+  evaluation runner.
 - **Phase 4 (approval and audit) — FORMALLY ACCEPTED (complete).** Final independent
   review at `41f1df4` returned **PASS**: all six findings independently resolved, **305
   tests passed**, all quality gates passed. Baseline committed at `2b07583`; corrections
@@ -149,11 +154,23 @@ Non-negotiables:
     independently resolved (P1-1, P1-2, P1-3, P1-4, P2-1, P2-2); **305 tests passed**
     (15.32s); all reported quality gates passed. **Phase 4 is formally accepted and
     complete.** See `docs/reviews/PHASE_4.md`.
-- **Phase 5 (UI) — OWNER-ACCEPTED VISUAL BASELINE (not committed; independent engineering
-  review pending).** The initial functional Streamlit implementation passed 318 tests but failed
-  owner visual acceptance. The owner-authorised refinement preserves every existing
-  Phase 5 interaction and the accepted backend boundaries while replacing the generic
-  presentation:
+- **Phase 5 (UI) — INDEPENDENT REVIEW COMPLETE; CORRECTIONS APPLIED (not committed; pending
+  owner acceptance).** Independent Codex review of `41f1df4..d266539` returned **FAIL** (2
+  high, 5 medium, 1 low; 330 tests + browser verification in both themes). All eight findings
+  were corrected under owner authorisation (see §3b and `docs/reviews/PHASE_5.md`): **H1**
+  one authoritative credential resolver (env-over-`.env` precedence) used for both
+  availability and transport; **H2** immutable per-run provenance in the append-only started
+  audit event (no schema change), rendered by the run's own mode; **M1** live re-verification
+  before showing "Verified" (reusing the approval mechanism; approval unchanged); **M2**
+  run-level audit filtering + safe, exception-safe, approved-content-only execution trace
+  summaries (2nd corrective round; see §3b); **M3** `SampleInvestigator` moved to
+  `veylattice/sampling.py` + narrow service read accessors; **M4** untrusted prose and **all
+  identifier/record sinks** rendered inert (`st.text` + `_safe_inline`/`_safe_id`; 2nd
+  corrective round); **M5** dark default (owner-approved deviation, below); **L1**
+  pinned-Streamlit CSS compatibility risk documented. `uv run pytest` = **357 passed**; Ruff
+  lint/format clean; no live/paid call, schema migration, commit or frozen-doc change. **The
+  owner-accepted visual baseline
+  refinement below is unchanged** and preserves every Phase 5 interaction and backend boundary:
   - **Shell:** three-layer Veylattice mark/wordmark, compact native button navigation with
     active state, wide 1560px workspace, compact environment and mode indicators.
   - **Requests:** designed KPI cards, integrated search/department/status filters, and a
@@ -201,6 +218,87 @@ Non-negotiables:
     confirmed the result visually and functionally. The backup stash
     (`codex-phase5-typography-wip (unaccepted)`, stash commit `9f59ac2`) is retained.
 - **Phases 6–7: not implemented.**
+
+### 3a. Live-execution record (factual correction, 2 Dec 2026)
+Earlier notes in this file (and in `CHANGELOG.md`) stated that no live/paid API call had been
+made. **That is corrected:** a successful **single-case live smoke** was performed during
+Phase 3. Recorded facts (owner-supplied):
+
+| Field | Value |
+|---|---|
+| Case | IT-001 |
+| Run ID | `ca97fd242eff409491defafaed63d966` |
+| Model | `claude-haiku-5-5` |
+| Status | `SUCCEEDED` |
+| Model attempts | 3 |
+| Tool invocations | 7 |
+| Evidence checks | 5/5 passed |
+| Receipt | verified |
+| Outcome | `route_to_fulfilment` |
+| Elapsed | 6.474 s |
+| Estimated cost | USD 0.001763 |
+
+**Scope of this fact:** it establishes that the v1.1 live path worked once, end-to-end, with
+a verified receipt. It is **not** the full live evaluation. The **outstanding** work is the
+Phase 6 / 6B **eight-case live evaluation** (isolated DB, per-run budgets, measured metrics),
+which has not been run. Per the master plan §2, the IT-001 smoke must **not** be treated as a
+v1.2 privacy/performance evaluation, and (owner, this round) the v1.2 privacy gateway must
+**preserve the semantic correctness** of such investigations — the outcome and receipt
+verification — even though outbound payloads will intentionally change; v1.2 re-proves IT-001
+under the gateway rather than relying on this historical result.
+
+### 3b. Phase 5 independent-review corrections (2 Dec 2026)
+Independent Codex review of `41f1df4..d266539` returned **FAIL** (2 high, 5 medium, 1 low).
+All eight findings corrected under owner authorisation; full detail in
+`docs/reviews/PHASE_5.md`. Summary of dispositions and changed files:
+
+| Finding | Disposition | Key changed files |
+|---|---|---|
+| H1 credential resolution | RESOLVED — one `config.resolve_api_key` (env > `.env`) for both availability + transport | `config.py`, `ui.py`, tests |
+| H2 run provenance | RESOLVED — immutable mode in the append-only started audit event (no schema change); rendered by run mode; legacy → `unknown` | `service.py`, `ui.py`, tests |
+| M1 receipt verification | RESOLVED — `verify_current_receipt` re-verifies before "Verified" (reuses approval mechanism; approval unchanged) | `service.py`, `ui.py`, tests |
+| M2 safe/exception-safe traces | RESOLVED (2nd corrective round) — run-level audit filter + argument/result summaries built **only from the dispatched result's approved content** (never raw args): raw identifiers omitted, error codes → fixed descriptions (no raw message echo), submit shows canonical enums only; helpers **total/exception-safe** (fixes the `findings: 7` TypeError); unrecognised tool name sanitised at `SafeToolEvent`; reopened runs "unavailable (not retained)"; no persistence change; `invalid_arguments`/retry preserved | `agent.py`, `ui.py`, tests |
+| M3 service boundary | RESOLVED — `SampleInvestigator` → `sampling.py`; narrow service read accessors; UI off repository/policies | `sampling.py` (new), `service.py`, `ui.py`, tests |
+| M4 untrusted identifiers | RESOLVED (2nd corrective round) — untrusted identifiers no longer in Markdown backtick code spans; one `_safe_inline`/`_safe_id` neutraliser (HTML-escape + **entity-encode** Markdown chars, no backslash artefacts) applied across **all** sinks (record panels, queue, case card, evidence table, recommendation summary, check cells, key details, run/fixture/policy/model ids, audit summary, `_chip`); prose stays literal `st.text`; `_escape_md` removed | `ui.py`, tests |
+| M5 theme default | RESOLVED — dark default (**owner-approved deviation from frozen v1.1**, §3c); native light retained | `.streamlit/config.toml` (comment), tests |
+| L1 CSS compatibility | DOCUMENTED — pinned-Streamlit selector risk noted; no redesign | `ui.py`, tests |
+
+**Guarantees preserved:** the 330 pre-existing tests still pass unchanged in intent; targeted
+regression tests added per finding (`tests/test_phase5_review.py`, plus an extended
+`tests/test_agent.py` with M2 adversarial reproductions); `uv run pytest` = **357 passed**;
+Ruff lint/format clean. **No schema migration** (H2 uses the append-only audit detail;
+`SCHEMA_VERSION` stays 1 and existing DBs open unchanged — a dedicated test asserts this) and
+**no per-tool-trace persistence change** (M2 renders in-session genuine activity; reopened runs
+are labelled unavailable). Receipt verification and approval were **not** weakened (M1 is
+display-only; approval still re-verifies independently). No live/paid call, no credential
+inspection, no commit/push, no frozen v1.1 document modified. **Pending owner acceptance** (and
+the owner's own browser re-check in both themes).
+
+**M2 & M4 second corrective round (2026-12-03).** A follow-up independent review reproduced two
+residual defects and passed the other six findings.
+- **M2** — the prior pass built trace summaries from the **raw** model arguments, which leaked
+  sensitive text (raw record identifiers, raw error messages) and raised a `TypeError` on a
+  malformed `submit_recommendation` with `findings: 7` (`len(7)`). Fixed: `_trace_args`/
+  `_trace_detail` now read **only** a successfully dispatched `ToolResult`'s approved content —
+  raw identifiers omitted, error codes mapped to fixed descriptions (no raw message), submit
+  shows canonical enums only; both helpers are total/exception-safe; the unrecognised tool name
+  is sanitised at `SafeToolEvent`. `invalid_arguments` + model retry preserved. No persistence
+  change.
+- **M4** — the prior pass still interpolated untrusted **identifiers** into Markdown backtick
+  code spans (and used HTML-only `_escape` on other untrusted values). Fixed with one
+  `_safe_inline`/`_safe_id` neutraliser (HTML-escape + numeric-entity-encode Markdown chars; no
+  backslash artefacts) applied across **all** rendering sinks after a codebase-wide sweep; the
+  backslash-based `_escape_md` was removed.
+Both reproduced before→after in regression tests; see `docs/reviews/PHASE_5.md` (M2, M4).
+
+### 3c. Owner-approved deviation from frozen v1.1 — dark default theme
+The frozen `docs/SPECIFICATION.md` specifies a **light default** ("Light default, canvas
+#FAFAF9…"). The owner has **explicitly approved dark as the default theme** for the released
+Phase 5 UI, with the native user-selectable **light** theme retained (`.streamlit/config.toml`
+defines both `[theme.dark]` and `[theme.light]`; `base = "dark"`). This is a **narrow,
+recorded deviation**: the frozen specification is **not** modified, and the accepted theme
+design is not reversed. Recorded here and in `docs/reviews/PHASE_5.md` (M5) per owner
+instruction.
 
 ## 4. Implemented modules and interfaces
 Flat package `veylattice/` (editable install); fixtures in `data/`; entry `app.py`
@@ -364,7 +462,8 @@ now, run_id_factory, max_*...)` runs one bounded investigation via
   (estimate only; pricing dated 2026-11-27), ordered `ToolCallTrace` (no
   chain-of-thought), attempt/invocation counts, peak estimated input, elapsed time.
 
-Phase 3C API-integration readiness (same module; no live call yet):
+Phase 3C API-integration readiness (same module; the single-case live smoke has since been
+run successfully — see §3a):
 - `build_live_transport(api_key, *, model, timeout, thinking)` — constructs
   `anthropic.Anthropic(max_retries=0, timeout=…)` (SDK retries disabled; `anthropic`
   imported lazily) and returns an `AnthropicTransport`. The key is passed straight to
@@ -572,9 +671,10 @@ into the agent's system prompt or runtime context.**
   `e540080` returned **PASS FOR LIVE VERIFICATION**: all eight findings independently
   resolved, **252 tests passed**, all eight canonical scenarios passed, all gates
   passed, no material regressions. The offline engineering review is accepted;
-  **Phase 3 final acceptance remains pending live verification** (owner-authorised paid
-  smoke test). See `docs/reviews/PHASE_3.md`. A further independent review is also
-  planned for Phase 6 (see §10).
+  **Phase 3 live verification was then satisfied by a successful owner-authorised single-case
+  live smoke** (IT-001, `route_to_fulfilment`, verified — §3a). See `docs/reviews/PHASE_3.md`.
+  The full eight-case live evaluation remains outstanding (Phase 6). A further independent
+  review is also planned for Phase 6 (see §10).
 - **Phase 4 (approval and audit) is implemented** (not yet independently reviewed; not
   committed): persistence/state machine, investigation lifecycle + controlled retry,
   human approval/rejection, authoritative receipt re-verification before approval,
@@ -640,8 +740,10 @@ into the agent's system prompt or runtime context.**
 - **Packaging limitation:** `data/` is at the repo root and resolved via repo-root
   discovery; it is not yet included as wheel package data (fine for editable dev/CI;
   revisit before any packaged distribution in Phase 7).
-- No live model call has been made. SDK/model compatibility is verified offline; only
-  the real paid round-trip is unverified until the owner runs the smoke test.
+- **One live model call has been made:** the successful single-case IT-001 smoke (§3a),
+  which exercised the real paid round-trip on `claude-haiku-5-5`. SDK/model compatibility is
+  therefore verified both offline and by that one live run. The full eight-case live
+  evaluation (Phase 6) is still outstanding.
 
 ## 8. Phase 3 starting instructions
 The next session must: inspect git state; read the authoritative docs (§2), this
@@ -671,9 +773,10 @@ Constraints carried into Phase 3:
   Config reads `ANTHROPIC_API_KEY` from the environment/`.env` but it is unused until
   Phase 3. `.env` is git-ignored; `.env.example` is the template. Never read/print
   `.env` contents or commit secrets.
-- **No paid API calls have been made.** The owner will purchase ~US$5–10 of Anthropic
-  credits when live integration is authorised. Before any paid inference: verify model
-  id (`claude-haiku-5-5`) and SDK compatibility and confirm pricing with the owner.
+- **One paid API call has been made:** the owner-authorised single-case IT-001 live smoke
+  (§3a, est. USD 0.001763). No other paid inference has occurred; the full eight-case live
+  evaluation is still pending owner authorisation. Before any further paid inference: confirm
+  the exact case list, model id (`claude-haiku-5-5`), budget caps and pricing with the owner.
 
 ## 10. Git workflow
 - Private GitHub repo `Aarya1801/veylattice`; work on `main`, remote `origin`.
@@ -681,3 +784,310 @@ Constraints carried into Phase 3:
   commit → push → confirm CI. No unauthorised commits, pushes or scope changes; no
   history rewriting. Implement only the authorised phase and stop at the gate.
 - Independent Codex review is planned for **Phase 6**; public release for **Phase 7**.
+
+## 11. v1.2 extension — proposal recorded, reconciliation complete (documentation only)
+On 2 Dec 2026 the owner requested the **proactive-discovery + outbound-privacy**
+extension. The consolidated proposal is `docs/VEYLATTICE_V1_2_IMPLEMENTATION_PLAN.md`
+(moved from the repo root into `docs/` on 2 Dec 2026 per owner decision 6; it was
+untracked, so a plain file move). It is an **additive extension to frozen v1.1, not a
+replacement**, and carries its own review gates (Phase 5.5A–F, 6A–C, 7). **No v1.2 runtime
+code, migration, commit, push, branch switch or paid call has been made.** Frozen v1.1 docs
+are unchanged. The direction is approved; individual changes still require the existing
+gates.
+
+**Status:** Section 0 first task (reconcile + worksheet) accepted by the owner. A v1.2
+specification package under `docs/v1.2/` has been **independently reviewed** (Codex design
+review); the owner **accepts its ten architectural findings and proposed contracts**, now
+resolved in the docs (§11.10). **As of 4 Dec 2026 the owner has confirmed green CI on
+`f9d9b65` and accepted and frozen the reconciled specifications: checkpoint 5.5A is ACCEPTED
+and the `docs/v1.2/*` package and master plan are ACCEPTED/FROZEN (§11.11).** The frozen
+contracts (ARCHITECTURE §7) are transcribed to runtime code only during later checkpoints;
+no runtime code has been written. See §11.6–§11.8 for the owner decisions, document index and
+roadmap; §11.9 for the design-review decisions; **§11.10 for the design-review acceptance and
+the updated baseline; §11.11 for CI confirmation, the 5.5A freeze and the extension branch.**
+
+### 11.1 Baseline verification (local, 2 Dec 2026)
+- `HEAD` = `origin/main` = `d266539560485f2ed448d0cbe2d24aab89c90c4b` (matches the plan's
+  baseline). Tracked tree clean; only untracked items are `New folder/` and the plan
+  file. Stash `stash@{0}` = `9f59ac29b93ac1da5b4d35824878e1de68670c7e`
+  (`codex-phase5-typography-wip (unaccepted)`) preserved; `.env` and runtime DB untouched
+  (not inspected).
+- Offline gates re-run and **independently confirmed**: `uv run ruff check .` clean,
+  `uv run ruff format --check .` clean (38 files), **`uv run pytest` = 330 passed**
+  (26.65s). This matches the reported anchor.
+- **Remote CI: UNVERIFIED** from this environment (`gh` not installed; no unauthenticated
+  GitHub call made). Do not infer green CI from the successful push. **Decision needed.**
+- **Phase 5 independent engineering review: OUTSTANDING.** `docs/reviews/` contains only
+  `PHASE_2.md`, `PHASE_3.md`, `PHASE_4.md`. Per plan Section 0 this review **must be
+  completed before any Phase 5.5 extension work** — a hard gate.
+
+### 11.2 Compatibility worksheet (plan Section 14) — code-verified
+Each row marked **OK** (compatible) / **NARROW** (needs a small reviewed change) /
+**BLOCK** (blocker / explicit decision required).
+
+| Area | Finding (actual code) | Mark |
+|---|---|---|
+| Baseline & review | HEAD=origin/main=`d266539`, clean tree, stash/untracked/.env preserved, 330 tests + Ruff/format clean locally. Phase 5 independent review missing; remote CI unverified here. | **BLOCK** (Phase 5 review; CI) |
+| Models, fixtures & source repo | `FixtureRepository.get_request` serves only the 8 immutable fixture IDs; `authoritative_scope` derives minimal scope; `.fixture_version`/`.catalogue.content_hash` bind the single authoritative `policies.Snapshot`. A 10k generated dataset needs a **separate id namespace + a new isolated versioned repo** implementing the `Snapshot` protocol — the static lookup cannot serve arbitrary cases. Honestly expressible detectors: duplicate (supplier+invoice fingerprint), amount≠PO, missing approval, licence-seat shortage. | **NARROW** |
+| Policy evaluator | Exactly 4 finance + 4 IT outcomes, each tied to deterministic checks (`data/policies.json`). Finance amount check is **exact equality (integer minor units), not a tolerance threshold** — the plan's "actual policy threshold" for a discrepancy detector **does not exist**; a discrepancy maps to existing `request_clarification` (amount mismatch) / `escalate_finance_review` (missing PO). Duplicate→`escalate_duplicate`; licence shortage→`request_licence_review`. **Unusual-spend and underused-licence signals have no matching outcome → leads only.** | **BLOCK** (confirm no invented threshold) |
+| Investigation entrypoint & service | **No request-creation entrypoint exists.** Requests enter only via `repository.seed_requests` from fixtures; `service.start_investigation` requires a pre-seeded row and enforces the state machine + one-at-a-time guard + receipt verification. The finding→request bridge needs a **new narrow idempotent create-case entrypoint** on `InvestigationService` that binds an immutable generated case to its snapshot without bypassing those guards. Largest single integration item. | **NARROW** (new seam; approve contract) |
+| Agent & tool dispatcher | First user turn + trusted identifiers built in `Investigator.investigate`; model-facing tool results originate as `ToolResult.content` from `ToolSession.dispatch`; observed `RetrievalLedger`; limits are constants (10/12/1024/120s/1 retry/16k). Projections interpose at tool-result content + first user turn without changing budgets or dynamic tool selection. | **OK** |
+| Model transport | Single outbound assembly point `AnthropicTransport.send` → `messages.create(system=, tools=, messages=)`; `ModelRequest` carries system/tools/messages; transport is already injectable (offline fake). The **last-outbound gate** can wrap the transport and validate the complete serialized payload; a fake transport can capture real bytes. | **OK** |
+| Evidence & receipts | `policies.build_receipt`/`verify_receipt` are authoritative and snapshot-bound (`_bind_inputs_to_snapshot`, retained content hashes). Opaque aliases must map **locally only**; the dispatcher resolves aliases→canonical before authoritative reads; recomputation stays on canonical records. If projection references must appear **inside** the receipt, that is a **v1.2 receipt amendment → stop and approve** (recommend avoiding). | **NARROW** (keep receipt authority; approve any amendment) |
+| Persistence & audit | Fixed 5-table schema with composite FKs + `UNIQUE(run_id)`; `open_database` rejects foreign/unversioned DBs (`SCHEMA_VERSION`=1, `verify_schema`). Prefer a **separate extension DB / additive tables** for scans+findings; cross-DB writes must not break approval atomicity → idempotent durable mapping. Any migration needs explicit design + legacy/foreign-rejection tests + backup. | **NARROW** (additive, isolated) |
+| UI | `ui.main` depends only on `InvestigationService`; three-view dispatch; dual-theme tokens; escaped static HTML. A single **Discovery view** can be added on existing patterns without touching Requests/Receipt/Audit/Evaluation. | **OK** |
+| Evaluation & replay | Oracle isolated (`evaluation.load_expected_results` only; never wired into reads/prompt); 8-case oracle intact. Discovery eval needs an **independent truth manifest** separate from the fixture bundle. **Replay is NOT implemented**: `data/replays/` is empty, `ToolCallTrace` is in-memory only, replay mode falls to `_DisabledInvestigator` — no on-disk trace format/loader exists yet (a gap, not a regression). | **NARROW** (new manifest; design replay format only if in scope) |
+| Security & release | Synthetic-only; request-scoping **does not** guarantee field-level confidentiality (already documented in README "Production privacy considerations" + §7). `.env` gitignored, key never logged/stored. Provider data-handling unverified. The v1.2 positive allowlist + outbound gate is the core new safeguard; residual risk (local approved facts can still reveal patterns) must be stated. | **OK** (posture); gate is the new work |
+
+### 11.3 Proposed changed files by checkpoint (new unless marked *existing*)
+- **5.5A (design reconciliation):** docs only — this section; optional move of the plan to
+  `docs/`. No code.
+- **5.5B (dataset + scanner):** new `veylattice/discovery/{generator,detectors,findings}.py`;
+  new `data/synthetic/` (seeded dataset + independent manifest, separate namespace); new
+  `tests/test_discovery.py`. No existing-file change.
+- **5.5C (privacy projection + outbound gate):** new
+  `veylattice/privacy/{projections,aliasing,outbound_gate}.py`; new `tests/test_privacy.py`.
+  *Existing:* `veylattice/agent.py` (wrap transport with the gate; interpose projection on
+  tool-result content + first user turn), `veylattice/tools.py` (projection hook) — narrow,
+  versioned, reviewed.
+- **5.5D (investigation bridge):** new `veylattice/discovery/bridge.py` + an isolated
+  versioned snapshot repo for generated cases; new discovery/scan persistence (separate DB
+  or additive tables). *Existing:* `veylattice/service.py` (new idempotent create-case
+  entrypoint), `veylattice/repository.py` (additive storage).
+- **5.5E (UI):** *existing:* `veylattice/ui.py` (new Discovery view + nav entry),
+  `tests/test_ui.py`.
+- **5.5F (independent acceptance):** docs, `CHANGELOG.md`, `docs/reviews/PHASE_5_5.md`.
+
+**Unavoidable existing-file changes needing approval:** `agent.py`, `tools.py`,
+`service.py`, `repository.py`, `ui.py` — all narrow. **Contracts needing approval:**
+(a) discovery scan/finding schema; (b) new create-case service entrypoint; (c) per-tool/
+entity outbound projection contract; (d) any receipt-reference amendment (avoid if
+possible).
+
+### 11.4 Complexity, minimum vertical slice, deferrable
+- **Complexity:** large overall (touches 5 existing modules + several new packages + a
+  privacy gate + a second persistence store); medium per checkpoint.
+- **Minimum vertical slice (chosen — owner decision, §11.9):** the finance **invoice
+  amount-discrepancy** detector (exact-equality inequality → `request_clarification`) over a
+  seeded synthetic dataset → one finding → one privacy-projected investigation through the
+  **existing** service/approval/audit path → Discovery view with real counts. One statistical
+  spend-outlier detector stays a *lead*.
+- **Deferrable:** additional statistical detectors; IT underused-licence; AIOps telemetry
+  (v1.3, Section 12); 50k benchmark; multi-seed tuning; on-disk replay format unless
+  required.
+
+### 11.5 Blockers / decisions required before Phase 5.5B
+1. **Finish the Phase 5 independent engineering review** (hard Section 0 gate). — Review
+   **done**; corrections applied and pending owner acceptance (§3b, `docs/reviews/PHASE_5.md`).
+2. **Approve the new create-case service entrypoint** (no request-creation seam exists today).
+3. **Confirm detector↔outcome mapping uses existing equality-based outcomes**, not an
+   invented numeric tolerance (finance policy has no magnitude threshold).
+4. **Decide replay scope** — design an on-disk trace format only if v1.2 replay is wanted;
+   otherwise keep sample/live only.
+5. **Resolve remote CI verification** (unverifiable from this environment).
+6. **Decide whether to move the plan** to `docs/VEYLATTICE_V1_2_IMPLEMENTATION_PLAN.md`.
+
+**Recommendation:** the extension is materially larger than one phase. Per plan Section 14,
+either finish the v1.1 release first (Phase 5 review → Phase 6/7), or proceed on an isolated
+`feat/proactive-discovery-v1.2` branch with the extension **disabled by default** and
+committed slice-by-slice — without compromising any accepted v1.1 guarantee. Awaiting owner
+decision; no implementation until the reconciled design is approved.
+
+### 11.6 Owner decisions (recorded 2 Dec 2026)
+1. **Independent Phase 5 acceptance AND actual green remote CI are mandatory** before any
+   extension development.
+2. Approve designing a **narrow, idempotent `create_case` service entrypoint**; preserve
+   all existing lifecycle, snapshot, receipt, approval and audit guarantees.
+3. Use **actual existing policy semantics, including exact amount equality**. Do not invent
+   tolerances or unsupported outcomes. Unsupported discoveries stay **investigative leads**.
+4. Retain **genuine replay** in Phase 6, including selected generated cases. Define a
+   **versioned, privacy-safe trace format**. Do not fabricate model activity.
+5. Owner verifies remote CI manually. **No credential access; no permission bypass.**
+6. Move the master plan into `docs/` if not already there — **done** (now
+   `docs/VEYLATTICE_V1_2_IMPLEMENTATION_PLAN.md`).
+7. Develop v1.2 on **`feat/proactive-discovery-v1.2`** from the independently accepted
+   Phase 5 baseline. Keep `main` stable and the extension **disabled by default** until
+   acceptance.
+
+### 11.7 v1.2 document index and roadmap
+PROPOSED v1.2 specification package (documentation only; additive to frozen v1.1; marked
+PROPOSED until owner approval **and** independent design review):
+- `docs/v1.2/SPECIFICATION.md` — extension product scope, user stories, finding contract,
+  supported-vs-lead rule, data boundary, in/out of scope, honesty constraints.
+- `docs/v1.2/ARCHITECTURE.md` — seams, new/changed components, and the **resolved worksheet
+  decisions** (namespace + versioned snapshots; local authority vs projections; alias
+  resolution + receipt; safe dynamic case creation; dedup + concurrency; DB isolation with
+  **no v1.1 migration**; detector feasibility + ground truth; replay + sanitisation;
+  feature flag + legacy compat).
+- `docs/v1.2/DEVELOPMENT_PLAN.md` — checkpoints **5.5A–F, 6A–C, 7**, each with objectives/
+  prerequisites, exact new/existing files, interfaces/contracts, implementation sequence,
+  non-goals, tests (unit/integration/regression), measurable acceptance criteria, security/
+  privacy requirements, failure/rollback, and owner/independent-review gates.
+- `docs/v1.2/PRIVACY.md` — threat model, positive allowlist, aliasing, receipt correctness,
+  last-outbound gate, injection/FIN-004 compatibility, trace sanitisation, canary audit,
+  current-vs-production posture.
+- `docs/v1.2/EVALUATION.md` — offline discovery metrics (6A), live agent + privacy eval
+  (6B), genuine replay + dashboard (6C), continuous regression/privacy gates, reporting
+  discipline.
+
+Checkpoint roadmap (gated, no dates): 5.5A design freeze → 5.5B dataset+scanner →
+5.5C privacy projection+gate → 5.5D bridge → 5.5E Discovery UI → 5.5F independent review +
+acceptance → 6A offline benchmarking → 6B live eval (authorised/paid) → 6C genuine replay +
+dashboard → 7 release. **Vertical slice = one detector path across 5.5A–F**; coverage
+expands only after it works. Infrastructure-telemetry AIOps stays a **separate future
+extension** (plan §12).
+
+### 11.8 Remaining decisions and next authorised task
+*(Several items below were resolved by owner decisions in §11.9 — slice detector, DB
+isolation and gate scope. The two hard prerequisites and the package approval remain.)*
+
+**Remaining decisions for the owner (before 5.5A implementation):**
+- Approve the PROPOSED `docs/v1.2/*` package (flip from PROPOSED to accepted), **and**
+  commission the **independent design review** of it.
+- Confirm the **vertical-slice detector**: finance **duplicate-invoice** (→ `escalate_duplicate`)
+  or **amount-discrepancy** (→ `request_clarification`). (Recommendation: start with whichever
+  is simplest to ground-truth; both map to existing outcomes.)
+- Confirm the **DB-isolation choice**: separate discovery DB (recommended; no v1.1 migration)
+  vs additive tables in the v1.1 DB (would touch `verify_schema`/`SCHEMA_VERSION`).
+- Confirm whether the outbound gate should **also** wrap the existing v1.1 live mode (a
+  versioned change, separately reviewed) or apply only to the flagged discovery path.
+- Satisfy the two hard prerequisites: **independent Phase 5 engineering review accepted** —
+  the review is now **done and its corrections applied** (§3b, `docs/reviews/PHASE_5.md`),
+  pending owner acceptance — and **owner-verified green remote CI** (still outstanding).
+
+**Next authorised task (when the owner approves):** 5.5A — design and specification freeze
+(a final code read → freeze contracts/schemas/file lists → independent design review →
+owner acceptance → create `feat/proactive-discovery-v1.2`). Still **no runtime code,
+migration, branch switch, secret access, paid call, commit or push** until 5.5A is
+authorised and its own gates are met.
+
+### 11.9 Owner decisions round 2 (2 Dec 2026) — package provisionally accepted for independent review
+The PROPOSED `docs/v1.2/*` package is **provisionally accepted for independent Codex design
+review** (still **PROPOSED / not frozen**). These decisions are now recorded and the v1.2
+docs updated accordingly; several §11.8 "remaining decisions" are hereby resolved:
+1. **First vertical-slice detector = invoice amount discrepancy** (exact integer-minor-unit
+   inequality → existing `request_clarification`; missing PO stays the separate
+   `escalate_finance_review` branch). No tolerances; exact equality preserved. *(Resolves the
+   §11.8 slice-detector choice.)*
+2. **Separate discovery database** (no v1.1 migration; `SCHEMA_VERSION` stays 1), with
+   explicit consistency + crash-recovery guarantees now specified in ARCHITECTURE §4.4–§4.6:
+   **deterministic request identity** (pure function of `dataset_version`+`finding_fingerprint`),
+   **PK-backed idempotent creation** (`requests.request_id` PRIMARY KEY, verified),
+   **requests-first write ordering** (no cross-DB transaction), **concurrency** resolved by the
+   shared deterministic id + PK conflict, and **partial-write recovery** via idempotent
+   startup/per-scan reconciliation (a link-without-request orphan is impossible).
+   *(Resolves the §11.8 DB-isolation choice.)*
+3. **Privacy gateway protects every live path in released v1.2, including the original eight
+   cases; no unfiltered fallback.** It is **always-on** and **not** behind the discovery flag.
+   Flag-off byte-identity is re-scoped to offline/sample/replay (the 330 tests make no live
+   call). The gateway intentionally changes the **live** payload but must **preserve the
+   semantic correctness** (deterministic outcome + verified receipt) of existing
+   investigations — including the historical IT-001 live smoke (§3a) — which v1.2 re-proves
+   under the gateway rather than assuming. Reconciliation in ARCHITECTURE §4.9; SPECIFICATION
+   §2/§5; PRIVACY §2/§9. *(Resolves the §11.8 gate-scope question.)*
+4. **Projections/alias translation must never weaken** canonical evidence verification,
+   snapshot integrity or Decision Receipt guarantees — explicit invariants + a
+   with/without-projection receipt-equality test in ARCHITECTURE §4.3.
+5. **Genuine replay stays a Phase 6 (6C) deliverable** — unchanged.
+6. **Complete checkpoint roadmap preserved** (5.5A–F, 6A–C, 7); infrastructure-specific AIOps
+   remains a **separately approved future extension** (plan §12).
+
+**Contracts now frozen by the design review (transcribed to code at 5.5A).** The reviewer
+returned values; they are recorded in ARCHITECTURE §7 and summarised in §11.10. No longer
+open: (1) request id (`DSC-{FIN|IT}-` + SHA-256 of canonical JSON, ≥128-bit, no pepper);
+(2) finding fingerprint (SHA-256 incl. `dataset_version`); (3) discovery persistence
+(`datasets`/`scans`/`findings`/membership/bindings, **no alias table**); (4) aliasing
+(in-memory ≥128-bit per run + inbound translator); (5) projection (typed DTO, every result +
+every error, workflow-level); (6) per-case facts for the eight cases (FIN-004); (7) trace
+envelope; (8) `create_case` (bound repo + expected snapshot version + pre-insert verify);
+(9) receipt regression (trusted-field equality, not byte equality; alias tokens rejected from
+summary/draft); (10) scope (statistical detector deferred past 5.5F) + flag-off/always-on test
+matrix.
+
+**Review-prep status.** Package reviewed; specs remain PROPOSED (not frozen until 5.5A).
+Prerequisite progress: the **Phase 5 independent engineering review is complete, accepted,
+committed and pushed** (§3b; FAIL → 8 findings resolved; **accepted commit `f9d9b65`; 357
+tests green**); **owner-verified green remote CI** is still outstanding. CI must be settled
+before 5.5A implementation. No v1.2 runtime code, migration, branch switch, secret access,
+paid call, or v1.2 commit/push has been made.
+
+### 11.10 Independent v1.2 design review — findings and contracts accepted (3 Dec 2026)
+The independent **Codex design review** of the `docs/v1.2/*` package is **complete**; the
+owner **accepts its ten architectural findings and proposed contracts** in full. The findings
+map to the ten open contracts in ARCHITECTURE §7 / §11.9. Acceptance is recorded and the v1.2
+docs updated to resolve them (documentation only). Four resolutions are specified concretely:
+
+1. **Updated extension baseline.** The accepted base is the pushed Phase 5-corrections commit
+   **`f9d9b65`** (357 tests green, Ruff/format clean), superseding the earlier reported
+   `d266539`/330. **Remote CI remains unverified** and is confirmed only by the owner
+   (SPECIFICATION §2 prerequisite 2; DEVELOPMENT_PLAN ground rules). A local pass is not CI.
+2. **Provider-origin content cannot bypass the privacy gate.** Every provider-origin message
+   part — model-generated text, model-produced `tool_use` arguments, and provider error
+   payloads — is **untrusted** and must itself pass the positive-allowlist / structural
+   validation on **every** outbound call. Nothing is trusted merely because it already sits in
+   conversation history; unvalidated provider-origin content **fails closed** (zero provider
+   calls). PRIVACY §5; ARCHITECTURE §5/§4.9.
+3. **Recoverable partial write vs corrupt binding.** A *recoverable partial write* (the
+   authoritative `requests` row committed but the derived discovery link is missing/incomplete)
+   is repaired idempotently by reconciliation. A *corrupt binding* (a link whose recomputed
+   deterministic id, `dataset_version`, finding fingerprint or snapshot binding is
+   **inconsistent** with the authoritative row) is **not** auto-repaired: it fails closed, is
+   surfaced, and requires fresh investigation or explicit supersession — never silent reuse.
+   ARCHITECTURE §4.6; DEVELOPMENT_PLAN 5.5D.
+4. **Statistical detectors deferred.** All statistical/outlier detectors (e.g. unusual supplier
+   spend) are **deferred until the first deterministic vertical slice passes 5.5F**. The slice
+   stays deterministic-only (invoice amount-discrepancy). SPECIFICATION §4.2; ARCHITECTURE §4.7;
+   DEVELOPMENT_PLAN slice/deferred.
+
+**Update (3 Dec 2026) — full review received; all ten contract decisions applied.** The
+reviewer's complete ten findings and the proposed contract **values** were supplied and are now
+transcribed into the v1.2 docs (ARCHITECTURE §4.3–§4.6/§5/§7, SPECIFICATION §4.1–§4.2, PRIVACY
+§3–§5/§7, DEVELOPMENT_PLAN 5.5C/5.5D). Beyond the four above, the additional decisions applied
+are: run-scoped **inbound alias translation** before Pydantic dispatch (finding 3); the gate
+sits at the **final SDK body in `AnthropicTransport.create_message`** — there is no `.send` —
+tested with a **fake SDK client** and raising **`privacy_blocked`** with zero SDK calls
+(finding 4); a **case-service router** reconstructing the immutable `GeneratedCaseRepository`
+from the durable binding (finding 5); the **binding/dataset registry are routing authority**
+and the **discovery DB is never dropped once a case exists**, with reconciliation failing closed
+on missing bindings and orphans (finding 6); **PK conflict requires binding equality**, not
+automatic success (finding 7); **`dataset_version` in the fingerprint** and amount-discrepancy
+findings bridged **only after canonical evaluation proves** the outcome (finding 8); the
+**`discovery_alias_map` table is removed** (in-memory aliases; crashed run → `FAILED`)
+(finding 9); and the **receipt/transcript rules** (digest-registered round-trip only; alias
+tokens rejected from summary/draft; trusted-field receipt comparison; exported vs private
+traces) (finding 10). Contract values frozen in ARCHITECTURE §7; **no value invented** beyond
+the review. The regression anchor is the **accepted baseline suite (357 at `f9d9b65`)**, not a
+hard-coded literal (finding 1).
+
+**Status update (4 Dec 2026).** Owner-verified green remote CI tied to `f9d9b65` is now
+**confirmed** — the one gate that remained in §11.10 is satisfied. See §11.11, which records
+5.5A acceptance, the specification freeze and the extension branch. No v1.2 runtime code,
+migration, secret access or paid call has been made; the only commit/push is the approved
+planning documentation on the extension branch.
+
+### 11.11 Owner CI confirmation + 5.5A acceptance — specifications frozen (4 Dec 2026)
+**Remote CI confirmed green on `f9d9b65` by the owner** — the last outstanding prerequisite in
+§11.10 is now satisfied. With the three documentation blockers from the independent re-review
+resolved (master-plan reconciliation to the `f9d9b65`/357 baseline and the corrected outbound
+seam — gate at the final `messages.create` kwargs in `AnthropicTransport.create_message`,
+verified with a fake SDK client, no `.send`; **all** statistical detectors deferred until the
+deterministic vertical slice passes 5.5F; known alias tokens **rejected** from persisted
+summary/draft fields as the single frozen contract, with the "narrow to structured evidence"
+alternative removed), the owner **accepts and freezes the reconciled v1.2 specifications**.
+
+- **Checkpoint 5.5A (design and specification freeze): ACCEPTED.** All §11.10 gates are met —
+  owner approval, independent design-review acceptance, the Section 14 worksheet complete, the
+  vertical slice and deferrables named, exact file/test lists, and owner-verified green CI.
+  5.5A is documentation-only; **no runtime code, test or migration was written.**
+- **Specifications frozen.** `docs/VEYLATTICE_V1_2_IMPLEMENTATION_PLAN.md` and `docs/v1.2/*`
+  move from **PROPOSED to ACCEPTED/FROZEN**. The contracts in ARCHITECTURE §7 are the frozen
+  5.5A contracts, transcribed to code only during later checkpoints.
+- **Branch.** The extension branch **`feat/proactive-discovery-v1.2`** is created from
+  **`f9d9b65`**; `main` stays stable. Only the approved planning documentation
+  (`docs/VEYLATTICE_V1_2_IMPLEMENTATION_PLAN.md`, `docs/v1.2/*`, this handover) is committed and
+  pushed on that branch. Unrelated local changes — the CHANGELOG/PHASE_3 live-smoke record
+  corrections and `New folder/` — are **preserved uncommitted**.
+
+**Next authorised task:** 5.5B — synthetic dataset + local discovery engine (the deterministic
+vertical-slice detector only), on the extension branch, behind `discovery_enabled=False`,
+fully offline with no paid call — and only when the owner explicitly authorises it.
