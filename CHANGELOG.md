@@ -1,5 +1,65 @@
 # Changelog
 ## Unreleased
+### Phase 5.5B — synthetic dataset + local discovery engine (2026-12-04, ACCEPTED — independent re-review PASS)
+First runtime slice of the v1.2 proactive-discovery extension, transcribing the frozen
+contracts (ARCHITECTURE §7, §4.5) to code. **Offline only** — no network, no API key, no
+model call anywhere. The discovery feature stays **disabled by default**
+(`discovery_enabled=False`); the v1.1 offline/sample/replay suite is unchanged and green. No
+v1.1 fixtures, oracle, policy definitions or frozen documents were modified; no DB migration;
+no commit/push. Awaiting the owner's 5.5B scan-correctness + manifest-independence gate before
+5.5C.
+
+- **Seeded synthetic dataset.** New `veylattice/discovery/generator.py` deterministically
+  generates ~10,000 fictitious source records (documented counts: 400 suppliers / 3,000
+  purchase orders / 5,000 invoices / 1,600 invoice-history entries). Same
+  `(seed, version, reference_date)` → byte-identical JSON, same `content_hash`, same
+  `dataset_version` (`<label>+<hash[:16]}>`). The pinned dataset and an **independent truth
+  manifest** are written to **separate** files under `data/synthetic/`; the manifest (planted
+  anomaly / near-miss labels) is isolated from every scan input exactly as the oracle is.
+- **Amount-discrepancy detector (the vertical slice).** New `veylattice/discovery/detectors.py`
+  flags an invoice whose amount is **not equal** to its linked purchase order by exact
+  integer-minor-unit comparison — the v1.1 `FIN_AMOUNT_MATCH` semantics, **no invented
+  tolerance**. A missing PO is excluded (separate escalation branch). A finding is marked
+  `supported` only after the **unchanged** v1.1 policy engine proves on canonical records that
+  the amount mismatch is the *decisive* failure (outcome `request_clarification`, finding 8);
+  otherwise it stays a lead. Scanning is a single indexed linear pass (no all-pairs, no
+  per-row model call). No statistical detector is built (deferred to post-5.5F).
+- **Finding contract + frozen fingerprint.** New `veylattice/discovery/findings.py` defines the
+  immutable `Finding` model and the SHA-256 fingerprint over canonical JSON of
+  `{fingerprint_schema_version, dataset_version, detector_id, detector_version, domain,
+  category, stable_source_key, sorted evidence identities}` — `dataset_version` included so a
+  re-scan can never overwrite a historical finding.
+- **Versioned discovery store.** New `veylattice/discovery/scan_store.py` holds the **separate**
+  discovery database (`.runtime/veylattice_discovery.db`) with its own schema version and
+  fail-safe open/verify/**reject-foreign** path, independent of the untouched v1.1
+  `open_database`. Tables: immutable `datasets` registry, `scans`, immutable `findings`
+  (upsert-by-fingerprint), `scan_findings` membership. No alias table, no generated-case
+  binding table yet (5.5C/5.5D). `ScanStore` provides dataset registration (idempotent;
+  content-hash conflict rejected), scan recording, and filtered reads.
+- **Config.** `veylattice/config.py` adds the `discovery_enabled` flag
+  (env `VEYLATTICE_DISCOVERY_ENABLED`, default `False`), a discovery-DB path setting, and a
+  `synthetic_data_dir()` helper. No behavioural change when the flag is off.
+- **Tests (+36).** `tests/test_discovery_generator.py`, `tests/test_discovery_detectors.py`,
+  `tests/test_discovery_store.py`: deterministic generation, documented counts, manifest
+  isolation, exact-equality detection, missing-PO exclusion, benign near-misses, supported-vs-
+  lead precedence, fingerprint stability, foreign-DB rejection, upsert idempotency, and the
+  flag-off default.
+
+  **Independent 5.5B review corrections (2026-12-04, four accepted findings; +8 regression
+  tests).** (1) `ScanStore.record_scan` now recomputes each finding's fingerprint and
+  `finding_id`, requires the finding's dataset/detector binding to equal the scan, rejects
+  duplicate inputs, and compares every immutable field explicitly on conflict (no
+  `INSERT OR IGNORE`). (2) `register_dataset` recomputes the content hash and derived
+  `dataset_version` from the records (via `generator.recompute_identity`) instead of trusting a
+  claimed hash, and compares all immutable registry metadata on re-registration. (3)
+  `verify_discovery_schema` now checks exact columns, declared types, nullability, primary keys,
+  UNIQUE constraints and foreign-key definitions — a look-alike DB with only the right table
+  names is rejected. (4) The inactive-supplier truth cohort now uses a purchase order genuinely
+  owned by its (inactive) supplier, so supplier status is the sole additional policy failure; a
+  generation-time assertion enforces this, and the pinned `data/synthetic/` artifacts were
+  regenerated (`dataset_version` changed). Full suite: **401 passed** (357 v1.1 + 44 discovery);
+  Ruff + format clean.
+
 ### Phase 5 — independent-review corrections (2026-12-03)
 Independent Codex review of the Phase 5 UI (`41f1df4..d266539`) returned **FAIL** (2 high, 5
 medium, 1 low). All eight findings were corrected under owner authorisation. The accepted

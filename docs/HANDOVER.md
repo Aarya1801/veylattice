@@ -801,8 +801,18 @@ review); the owner **accepts its ten architectural findings and proposed contrac
 resolved in the docs (§11.10). **As of 4 Dec 2026 the owner has confirmed green CI on
 `f9d9b65` and accepted and frozen the reconciled specifications: checkpoint 5.5A is ACCEPTED
 and the `docs/v1.2/*` package and master plan are ACCEPTED/FROZEN (§11.11).** The frozen
-contracts (ARCHITECTURE §7) are transcribed to runtime code only during later checkpoints;
-no runtime code has been written. See §11.6–§11.8 for the owner decisions, document index and
+contracts (ARCHITECTURE §7) are transcribed to runtime code checkpoint by checkpoint.
+**Checkpoint 5.5B (synthetic dataset + local discovery engine) is ACCEPTED on branch
+`feat/proactive-discovery-v1.2`.** The independent re-review returned **PASS** after all four
+findings from the first review (finding identity/scan-binding enforcement, dataset-hash
+recomputation, structural DB verification, and the inactive-supplier truth cohort) were
+resolved; the owner accepts the scan-correctness + manifest-independence gate (offline only;
+discovery disabled by default; 401 tests green, Ruff + format clean). New:
+`veylattice/discovery/{__init__,generator,detectors,findings,scan_store}.py`, the **pinned**
+`data/synthetic/{dataset,manifest}.json` artifacts, and three `tests/test_discovery_*.py`
+suites; `veylattice/config.py` gained the default-off `discovery_enabled` flag + discovery-DB
+path. No v1.1 fixtures/oracle/policy/docs changed; no DB migration. 5.5C–5.5F remain
+unimplemented. See §11.6–§11.8 for the owner decisions, document index and
 roadmap; §11.9 for the design-review decisions; **§11.10 for the design-review acceptance and
 the updated baseline; §11.11 for CI confirmation, the 5.5A freeze and the extension branch.**
 

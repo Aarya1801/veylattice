@@ -26,6 +26,15 @@ EXPECTED_RESULTS_FILE = "expected_results.json"
 # expected_results.json is deliberately excluded — it is evaluation-only.
 FIXTURE_FILES: tuple[str, ...] = (REQUESTS_FILE, FINANCE_FILE, IDENTITY_FILE)
 
+# v1.2 discovery (extension) filesystem layout. The seeded synthetic dataset and
+# its independent truth manifest live under ``data/synthetic/`` — a namespace that
+# is entirely separate from the eight immutable v1.1 fixtures above. The manifest
+# (ground truth) is isolated exactly like ``expected_results.json`` and is never a
+# scan input, tool output, prompt or UI value.
+SYNTHETIC_DATA_SUBDIR = "synthetic"
+SYNTHETIC_DATASET_FILE = "dataset.json"  # scan input (agent/scanner-visible)
+SYNTHETIC_MANIFEST_FILE = "manifest.json"  # ground-truth labels (isolated like the oracle)
+
 
 def find_repo_root(start: Path | None = None) -> Path:
     """Ascend from ``start`` (or this file) until a directory with pyproject.toml."""
@@ -47,6 +56,19 @@ def data_dir() -> Path:
     return find_repo_root() / "data"
 
 
+def synthetic_data_dir() -> Path:
+    """Directory holding the seeded synthetic discovery dataset and its manifest.
+
+    Overridable via ``VEYLATTICE_SYNTHETIC_DIR`` for tests or alternate layouts.
+    This is a v1.2 extension path only; nothing here is read when the discovery
+    feature flag is off.
+    """
+    override = os.environ.get("VEYLATTICE_SYNTHETIC_DIR")
+    if override:
+        return Path(override).resolve()
+    return data_dir() / SYNTHETIC_DATA_SUBDIR
+
+
 class Settings(BaseModel):
     """Runtime settings loaded from the environment with documented defaults."""
 
@@ -59,6 +81,16 @@ class Settings(BaseModel):
     db_path: Path = Path(".runtime/veylattice.db")
     has_api_key: bool = False
 
+    # v1.2 extension. ``discovery_enabled`` gates ONLY the discovery feature
+    # surface (scanner, findings/scan store, discovery DB, generated-case path and
+    # the Discovery view). It defaults to False, so an app built from these
+    # settings behaves exactly as v1.1 (ARCHITECTURE §4.9). It deliberately does
+    # NOT gate the privacy projection + outbound gate (a separate, always-on live
+    # property introduced in later checkpoints). Discovery-only state lives in a
+    # separate database file, never the v1.1 runtime DB.
+    discovery_enabled: bool = False
+    discovery_db_path: Path = Path(".runtime/veylattice_discovery.db")
+
 
 def load_settings(environ: dict[str, str] | None = None) -> Settings:
     """Build Settings from environment variables (never storing the raw key)."""
@@ -68,7 +100,23 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         anthropic_model=env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"),
         db_path=Path(env.get("VEYLATTICE_DB_PATH", ".runtime/veylattice.db")),
         has_api_key=bool(env.get("ANTHROPIC_API_KEY")),
+        discovery_enabled=_env_flag(env.get("VEYLATTICE_DISCOVERY_ENABLED")),
+        discovery_db_path=Path(
+            env.get("VEYLATTICE_DISCOVERY_DB_PATH", ".runtime/veylattice_discovery.db")
+        ),
     )
+
+
+def _env_flag(value: str | None) -> bool:
+    """Parse a boolean feature flag from an environment string.
+
+    Only the explicit, unambiguous truthy tokens enable the flag; anything else
+    (including unset, empty or an unrecognised value) leaves the feature off, so
+    the safe v1.1 default is never enabled by accident.
+    """
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def read_env_file(path: Path | str | None = None) -> dict[str, str]:
