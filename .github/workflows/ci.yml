@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - feat/proactive-discovery-v1.2
   pull_request:
     branches: [main]
 
