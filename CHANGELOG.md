@@ -1,5 +1,206 @@
 # Changelog
 ## Unreleased
+### Phase 5.5C accepted — independent re-review PASS (2026-12-06)
+The independent re-review confirms all four findings below are resolved and **accepts
+checkpoint 5.5C** (sub-slices 5.5C.1–5.5C.4 plus these fixes): projection confidentiality
+and fail-closed schema drift, alias translation and scope enforcement, the final SDK gate and
+bypass resistance, receipt canonical authority, trace/export safety, gated live entry points
+and legacy compatibility. Final local gates: Ruff lint + format clean, **552 passed** (357 core
++ 44 discovery + 151 privacy). The boundary is verified **offline** (fake SDK client) only; a
+live re-proof under the gate is Phase 6 work. Docs: `README.md` updated from `main`'s public
+README with clearly labelled feature-branch status and the accepted privacy capabilities;
+`AGENTS.md` gains the mandatory **Public Repository Safety** section, referenced from
+`CLAUDE.md`.
+
+### Phase 5.5C review fixes — independent review FAIL, four findings resolved (2026-12-06, ACCEPTED on re-review)
+The independent (Codex) review of the uncommitted 5.5C work returned **FAIL** with four
+findings, each reproduced by offline adversarial probes. All four are fixed below; nothing
+else was changed. Offline only (fake SDK clients); no paid call, commit or push. This
+**supersedes** two statements in the 5.5C.3 entry: the gate is no longer inert before
+`begin_run`, and the Phase-3 transport tests now engage it (see below).
+
+1. **HIGH — live entrypoints could bypass the boundary.** An unengaged gate now **blocks every
+   body** (no pass-through). An `Investigator` over a transport that carries a gate always
+   adopts that gate (plus a per-run `AliasMap`), and a different gate is a `ValueError`. The
+   live entrypoints (UI live mode, `run_live_smoke`) pass `require_gate=True`: a gateless
+   transport fails closed with `PRIVACY_BLOCKED` and **zero** model calls. A first turn the
+   gate or projection cannot approve also fails closed before any call.
+2. **HIGH — the gate did not validate the complete body.** `OutboundGate.validate_body` now
+   requires **exactly** the eight `messages.create` kwargs and validates every one: approved
+   `model`/`system`/`max_tokens` (recorded at `begin_run`), finite positive `timeout`,
+   `tool_choice` exactly `{"type": "auto"}`, `thinking` only `{"type": "disabled"}` or
+   `{"type": "enabled", "budget_tokens": <int>}`, tool definitions with exact keys, one of the
+   five tool names and **nested** input schemas restricted to an allowlisted keyword set, and
+   messages with exactly `role`/`content` whose blocks have exact per-type key sets (checked
+   at registration and on every call). Digests use strict JSON (no `default=str`, no NaN).
+3. **HIGH — trace exports could carry prohibited material.** `trace.py` now rebuilds every
+   capture and export **field by field** from explicit allowlists (exact top-level fields,
+   exact per-type block schemas, JSON-object `tool_result` contents) and rejects — rather
+   than drops — unknown fields. Prohibited keys (incl. `truth_manifest`, oracle keys,
+   chain-of-thought keys) are checked everywhere, including inside `tool_use` inputs and
+   decoded `tool_result` contents. `export_trace_envelope` now **requires**
+   `forbidden_values`, strictly re-validates the private capture, and re-runs every leak
+   check on the export, plus a canonical-**id-shape** check (fixture + generated namespaces)
+   that catches cross-case ids while not matching approved ids such as `POL-FIN-1`.
+4. **MEDIUM — successful-result schema drift did not fail closed.** `project_tool_result` now
+   requires the exact top-level field set of every successful tool result, and exact fields
+   for nested policy checks, validation checks and coverage; any extra or missing field
+   raises `ProjectionError`.
+
+**Tests.** Regression tests reproduce each finding: `tests/test_privacy_live_matrix.py`
+(gateless `run_live_smoke("FIN-004")` and UI live mode fail closed with zero calls; an
+`Investigator` adopts the transport's gate; mismatched gate rejected; smoke report via a gated
+run), `tests/test_privacy_outbound.py` (unengaged gate/transport blocks with zero SDK calls;
+canaries in `thinking`, extra message fields, extra/missing kwargs, unapproved values, nested
+schema keywords and non-JSON values all blocked), `tests/test_privacy_trace.py` (exports
+reject unknown top-level fields, `truth_manifest`, chain-of-thought, cross-case ids; run ids
+still checked; no false positive on policy ids; exact block schemas; built not copied),
+`tests/test_privacy_projections.py` (extra/missing fields in every successful result and in
+nested checks/coverage). **Changed existing tests (intended contract change):** in
+`tests/test_agent.py` the nine Phase-3 transport-mechanics calls now engage the gate for the
+exact request they send (`_engaged_create`), and
+`test_run_live_smoke_offline_with_injected_transport` — which exercised the very bypass in
+finding 1 — is replaced by `test_run_live_smoke_fails_closed_with_a_gateless_transport`; its
+report-format assertions moved to a gated run in the matrix suite.
+
+### Phase 5.5C.4 — privacy-safe trace envelope + live-path privacy matrix (2026-12-06, ACCEPTED with 5.5C)
+Completes the remaining frozen 5.5C requirements (ARCHITECTURE §4.8, §4.9, §7.7, §7.10;
+PRIVACY §7–§8; v1.2 DEVELOPMENT_PLAN 5.5C "Tests"). Offline only: fake SDK client, no model
+call, API key or network. **Not included:** replay loading/rendering (Phase 6C), trace
+persistence or export to disk, and 5.5D. No DB migration; no commit/push.
+
+- **Trace envelope (new `veylattice/privacy/trace.py`).** `build_trace_envelope` produces a
+  `private_local`, `exact`-fidelity envelope with the frozen fields (`schema_version`,
+  `projection_version`, `dataset_version`, `policy_version`, `model`, `mode`, `capture_time`,
+  `fidelity`, ordered approved `messages`, `usage`) plus a `visibility` label. Live mode only;
+  only `text`/`tool_use`/`tool_result` blocks under `user`/`assistant`; chain-of-thought blocks,
+  header/credential/alias-map keys, `sk-ant-` credential shapes and the run's canonical ids
+  **fail closed** (`TraceSanitisationError`, message never echoes content).
+  `export_trace_envelope` derives a **separate** export (private capture untouched) with model
+  prose withheld, labelled `redacted_non_exact`.
+- **Capture wiring (narrow change to `veylattice/agent.py`).** `InvestigationResult` gains an
+  optional, defaulted `privacy_trace` (in memory only; not persisted). A gated live run
+  re-validates its transcript against the run's own gate, then builds the envelope with the
+  alias map's canonical values + request id as forbidden values. No trace for inactive
+  boundaries (offline/sample/replay), for `PRIVACY_BLOCKED` runs, or when sanitisation fails.
+  New injectable UTC `wall_clock`. `AliasMap.canonical_values()` added for local leak checks.
+- **Tests (+57).** `tests/test_privacy_trace.py` (envelope fields, copy semantics, structural/
+  key/credential/canonical rejection, live-only, usage, version ids, export separation and
+  labelling). `tests/test_privacy_live_matrix.py`: a generic fake-SDK model that sees only gated
+  content drives **all eight original cases** to their oracle outcome with VERIFIED receipts
+  (FIN-004 escalation preserved, injection lines absent); per-case canaries (canonical ids,
+  names, approver/manager ids, subject, request text, raw tool-error text) absent from every
+  body and trace; exact private trace per case; UI live mode gated with `discovery_enabled` on
+  and off; `run_live_smoke` gated; gate block → `privacy_blocked`, zero SDK calls for the blocked
+  body, no retry, no trace, no payload in the message; offline double keeps the v1.1 first turn;
+  sample/replay build no transport and no trace.
+
+### Phase 5.5C.3 — outbound projection wiring + last-outbound gate (2026-12-06, ACCEPTED with 5.5C)
+Third slice of the v1.2 outbound privacy boundary, completing the always-on live path: the
+typed projection is now **wired** into the live message flow and the **last-outbound gate** is
+enforced inside the live transport (PRIVACY §2/§5; ARCHITECTURE §5, §4.9 / finding 4/5). No
+model call, API key or network — a **fake SDK client** captures the exact `messages.create`
+kwargs (the provider request body, not raw HTTP bytes). Activation is keyed to the live
+transport's gate, so **offline/sample/replay are byte-identical to v1.1** (no gate, no alias
+map → raw v1.1 first turn, no validation). No DB migration; no commit/push. **Deliberately out
+of this slice:** the versioned trace envelope (`trace.py`) and the flag-off/always-on test
+matrix beyond the live path exercised here (later 5.5C / 5.5F).
+
+- **Outbound projection wired (narrow change to `veylattice/agent.py`).** In live mode the first
+  turn is built **directly from the typed `project_case` DTO** (`_projected_user_message`) —
+  never the raw v1.1 message redacted — so canonical ids become run-scoped aliases and the
+  untrusted `request_text`/`subject`/`department` are excluded by construction (FIN-004
+  injection cannot cross). Every dispatched `ToolResult` is projected via `project_tool_result`
+  before it is appended to the transcript; a result with no projection rule **fails closed**
+  (`PRIVACY_BLOCKED`, zero further provider calls), never an unprojected leak. The per-run
+  `AliasMap` the projection mints is the **same** map the inbound translator (5.5C.2) resolves.
+- **Last-outbound gate (new `veylattice/privacy/outbound_gate.py`).** `OutboundGate` validates
+  the **complete** final SDK body — system prompt, tool schemas, every `user` block (projected
+  first turn + every projected `tool_result`) and every `assistant` block (model text and
+  model-produced `tool_use` arguments) — on **every** `messages.create`. App-origin content is
+  registered as the projection builds it; provider-origin content is trusted only as **exact,
+  digest-registered** response blocks for the same run. Any unapproved/unregistered part fails
+  the body **closed** (`PrivacyGateError` → `privacy_blocked`) **before** the SDK is called; the
+  raw blocked payload is never logged. The gate is **required at live-transport construction**
+  (`AnthropicTransport` always holds one; `build_live_transport` injects it) and validates only
+  once the investigator engages it per run (`begin_run`); a bare transport-mechanics unit test
+  leaves it inert, so the existing Phase-3 transport tests are unchanged.
+- **Shared wiring (narrow change to `veylattice/ui.py`, `veylattice/agent.py`).** New
+  `live_privacy_wiring(transport)` returns the transport's **own** gate + the `AliasMap` factory,
+  so the investigator and transport can never disagree about whether the boundary is on. Both
+  live composition sites (UI live mode and `run_live_smoke`) use it; a transport without a gate
+  (a test double) leaves the boundary inert. New `FailureReason.PRIVACY_BLOCKED`.
+- **Tests (+13).** `tests/test_privacy_outbound.py`: a full IT-001 live run driven entirely
+  through aliases via a fake SDK still reaches `route_to_fulfilment` with a **VERIFIED** receipt
+  under the gate (semantic correctness preserved); a canary audit asserting no canonical id
+  (`EMP-101`/`SW-010`/`EMP-900`/`IT-001`), real identity (`Priya Nair`/`IntelliJ IDEA`) or
+  untrusted request text crosses the boundary while aliases do; fail-closed on an un-projectable
+  result (one call sent, next body blocked); gate accepts registered app/provider blocks and
+  blocks unregistered user/assistant/system/tools/tool_choice parts and resets per run; the
+  final-SDK-body kwargs (incl. `thinking`) reach the gate; and flag-off byte-identity of the
+  first turn. `test_agent.py`/`test_privacy_*`/`test_phase5_review.py` re-run green.
+
+### Phase 5.5C.2 — inbound alias translation + receipt alias rejection (2026-12-04, ACCEPTED with 5.5C)
+Second slice of the v1.2 outbound privacy boundary, building on 5.5C.1 (PRIVACY §3–§4;
+ARCHITECTURE §4.3, §7.4 / finding 10). No model call, API key or network. Both mechanisms are
+**gated on an active run-scoped alias map**: with none bound, dispatch and finalisation are
+byte-identical to v1.1 (the offline/sample/replay suite and existing behaviour are unchanged).
+**Deliberately out of this slice:** the last-outbound gate in the live transport, and wiring
+the outbound projection that mints the aliases (later 5.5C). No DB migration; no commit/push.
+
+- **Run-scoped inbound translator (narrow change to `veylattice/tools.py`).** `ToolSession`
+  now accepts an optional `alias_map`; when present, `dispatch` resolves aliases to canonical
+  ids **before Pydantic validation and every authoritative read**, for exactly
+  `get_entity.record_id`, `submit_recommendation.request_id` and every
+  `findings[*].evidence_refs`. The observed-ledger and exact-citation checks therefore still
+  compare canonical values while the provider transcript stays alias-only. An unknown alias or
+  a wrong-kind alias is denied with the existing `scope_denied` error; a malformed shape is left
+  untouched so strict argument validation still reports `invalid_arguments`. Existing scope,
+  validation, mandatory-tool-activity and retry behaviour are unchanged.
+- **Receipt alias guard (narrow change to `veylattice/agent.py`).** `Investigator` accepts an
+  optional per-run `alias_map_factory`. At finalisation, before the receipt is built, the
+  model's `summary`/`communication_draft` are checked for **known** alias tokens; any match
+  fails the investigation closed (`VERIFICATION_FAILED`, no receipt), so a projection reference
+  can never enter the stored receipt. The receipt schema is unchanged; canonical evidence,
+  checks and snapshot digests remain authoritative. New `veylattice/privacy/receipt.py` holds
+  the `known_alias_tokens_in` detector.
+- **Tests (+20).** `tests/test_privacy_inbound.py`: alias resolution at dispatch, `scope_denied`
+  on unknown / wrong-kind / raw-canonical ids, `invalid_arguments` preserved, the no-alias-map
+  path unchanged, a full FIN-001 investigation driven entirely through aliases (record ids,
+  request id and evidence refs) that still accepts via canonical citation validation, and an
+  end-to-end IT-001 agent run proving the receipt carries no alias token and that an alias
+  echoed into the summary fails the run closed. `test_tools.py` + `test_agent.py` re-run green.
+
+### Phase 5.5C.1 — approved-fact projections + in-memory typed aliases (2026-12-04, ACCEPTED with 5.5C)
+First slice of the v1.2 outbound privacy boundary (the two independent primitives the rest of
+5.5C builds on), transcribing the frozen contracts (PRIVACY §2–§4; ARCHITECTURE §4.2–§4.3, §5,
+§7.4–§7.5). **Pure building blocks** — no model call, API key or network; nothing is wired into
+`agent.py` or `tools.py` yet. **Deliberately out of this slice:** the inbound alias translator
+before Pydantic dispatch, the last-outbound gate in the live transport, and the trace envelope
+(later 5.5C). No existing file changed; no v1.1 fixtures/oracle/policy/docs modified; no DB
+migration; no commit/push.
+
+- **In-memory typed aliasing.** New `veylattice/privacy/aliasing.py` — `AliasMap` mints
+  **random ≥128-bit** (`secrets`) typed tokens per investigation, keeps a both-direction
+  `alias ↔ canonical` map **in memory only** (never persisted, never emitted), is stable within
+  a run and fresh across runs, and resolves an alias only under its own `AliasKind` (unknown
+  alias / kind mismatch → `AliasScopeError`, code `scope_denied`).
+- **Positive-allowlist projections.** New `veylattice/privacy/projections.py` —
+  `project_case` (initial facts from trusted inputs only; untrusted `request_text`,
+  `subject`, `department` excluded by construction), `project_entity` (seven record types;
+  names, bank/tax ids, approver identity excluded; ids aliased), and `project_tool_result`
+  (every success **and** every error). The policy `observed`/`expected` strings and the raw
+  error messages (which embed canonical ids) are **not** forwarded; evidence refs become `ev_`
+  aliases. Unknown type/tool/error-code, a drifted record field, or an unexpected error extra
+  **fails closed** (`ProjectionError`). `PROJECTION_VERSION = "1"` frozen for the later trace
+  envelope.
+- **Tests (+27).** `tests/test_privacy_aliasing.py`, `tests/test_privacy_projections.py`:
+  token entropy, within-run stability, cross-run freshness, kind-scoped resolution; and —
+  against the real fixtures and dispatched tool results — name/identity exclusion, evidence
+  aliasing, alias consistency between the case and the retrieved record, fail-closed paths, and
+  a **FIN-004 canary** asserting the embedded prompt injection and supplier name never cross the
+  boundary while the structured finance facts are preserved.
+
 ### Phase 5.5B — synthetic dataset + local discovery engine (2026-12-04, ACCEPTED — independent re-review PASS)
 First runtime slice of the v1.2 proactive-discovery extension, transcribing the frozen
 contracts (ARCHITECTURE §7, §4.5) to code. **Offline only** — no network, no API key, no
@@ -129,6 +330,18 @@ v1.1 document modified. Full record: `docs/reviews/PHASE_5.md`; summary in
   clean. Changed: `veylattice/{agent,config,service,ui}.py`, new `veylattice/sampling.py`,
   `tests/{test_phase5_review,test_agent,test_ui}.py`, `.streamlit/config.toml` (comment),
   `docs/reviews/PHASE_5.md`, `docs/HANDOVER.md`.
+
+### Correction (2026-12-02) — live-execution record
+Documentation-only correction. Earlier entries below (Phase 3 and Phase 3C) stated that no
+live/paid API call had been made; those statements were accurate at the time each entry was
+written but are now **superseded by fact**. A successful owner-authorised **single-case live
+smoke** was performed during Phase 3: case **IT-001**, run
+`ca97fd242eff409491defafaed63d966`, model `claude-haiku-5-5`, status `SUCCEEDED`,
+`route_to_fulfilment`, receipt **verified**, 5/5 checks, 3 model attempts / 7 tool
+invocations, 6.474 s, est. **USD 0.001763**. This is a **single-case smoke** and is distinct
+from the **outstanding full eight-case live evaluation** (Phase 6), which has not been run.
+Historical entries below are left intact (not rewritten); see `docs/HANDOVER.md` §3a for the
+authoritative current record.
 
 ### Phase 5 — Typography, navigation and QA refinement + privacy documentation (owner-accepted)
 A focused, owner-authorised refinement on top of the **accepted visual baseline**

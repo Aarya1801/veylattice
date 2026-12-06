@@ -49,6 +49,7 @@ from .models import (
     Workflow,
     outcomes_for,
 )
+from .privacy.aliasing import AliasKind, AliasMap, AliasScopeError
 from .repository import FixtureRepository, ScopeError
 
 # --------------------------------------------------------------------------- #
@@ -74,6 +75,16 @@ _ENTITY_TYPES_BY_WORKFLOW: dict[Workflow, tuple[str, ...]] = {
 _RELATED_TYPES_BY_WORKFLOW: dict[Workflow, tuple[str, ...]] = {
     Workflow.FINANCE: ("invoice_history",),
     Workflow.IT: ("manager_approval", "licence"),
+}
+
+# Alias namespace for a ``get_entity.record_id``, keyed by the model-facing
+# ``record_type``. Only these four types are retrievable by id; a ``record_type``
+# outside this map is left untranslated so normal scope/validation rejects it.
+_GET_ENTITY_ALIAS_KIND: dict[str, AliasKind] = {
+    "supplier": AliasKind.SUPPLIER,
+    "purchase_order": AliasKind.PURCHASE_ORDER,
+    "employee": AliasKind.EMPLOYEE,
+    "software": AliasKind.SOFTWARE,
 }
 
 # Typed error codes returned to the model (never a raw exception/stack trace).
@@ -439,9 +450,23 @@ class ToolSession:
     performs no model calls and mutates no persistent state.
     """
 
-    def __init__(self, repository: FixtureRepository, request_id: str) -> None:
+    def __init__(
+        self,
+        repository: FixtureRepository,
+        request_id: str,
+        *,
+        alias_map: AliasMap | None = None,
+    ) -> None:
         self._repo = repository
         self._request = repository.get_request(request_id)
+        # Run-scoped inbound alias translation. When an ``AliasMap`` is supplied (the
+        # live privacy boundary is active), incoming aliases are resolved to
+        # canonical ids BEFORE Pydantic validation and every authoritative read, so
+        # the ledger and citation checks still compare canonical values while the
+        # provider transcript stays alias-only (PRIVACY §3; ARCHITECTURE §4.3). When
+        # it is ``None`` (offline / sample / existing v1.1 paths), dispatch is
+        # byte-identical to before — no translation happens.
+        self._alias_map = alias_map
         self._ledger = RetrievalLedger(self._request)
         # Mandatory tool-activity tracking (ARCHITECTURE.md "Tool contracts"):
         # a recommendation is valid only after the policy has been retrieved and
@@ -454,6 +479,11 @@ class ToolSession:
     @property
     def request(self) -> BusinessRequest:
         return self._request
+
+    @property
+    def alias_map(self) -> AliasMap | None:
+        """The run-scoped alias map, or ``None`` when the boundary is inactive."""
+        return self._alias_map
 
     @property
     def ledger(self) -> RetrievalLedger:
@@ -604,6 +634,15 @@ class ToolSession:
         if tool_name not in TOOL_NAMES:
             return _error(tool_name, UNKNOWN_TOOL, f"tool {tool_name!r} is not available")
 
+        # Run-scoped inbound alias translation, BEFORE Pydantic validation and any
+        # authoritative read. A no-op when no alias map is bound; otherwise an
+        # unknown alias or a kind mismatch is denied with a fixed ``scope_denied``.
+        if self._alias_map is not None:
+            try:
+                arguments = self._translate_inbound(tool_name, arguments)
+            except AliasScopeError as exc:
+                return _error(tool_name, SCOPE_DENIED, str(exc))
+
         arg_model = _ARG_MODELS[tool_name]
         try:
             args = arg_model.model_validate(dict(arguments))
@@ -620,6 +659,55 @@ class ToolSession:
             return self._validate_request()
         assert isinstance(args, SubmitRecommendationArgs)
         return self._submit_recommendation(args)
+
+    # -- inbound alias translation ----------------------------------------- #
+
+    def _translate_inbound(self, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Resolve the aliases a live model may send back to canonical ids.
+
+        Exactly three argument locations are translated (PRIVACY §3; ARCHITECTURE
+        §4.3): ``get_entity.record_id``, ``submit_recommendation.request_id`` and
+        every ``submit_recommendation.findings[*].evidence_refs``. A malformed shape
+        is left untouched so the strict argument model still reports
+        ``invalid_arguments``; an alias that is unknown or of the wrong kind raises
+        :class:`AliasScopeError`, which dispatch maps to ``scope_denied``.
+        """
+        alias_map = self._alias_map
+        assert alias_map is not None  # dispatch only calls this when a map is bound
+        translated = dict(arguments)
+
+        if tool_name == GET_ENTITY:
+            record_type = translated.get("record_type")
+            record_id = translated.get("record_id")
+            kind = _GET_ENTITY_ALIAS_KIND.get(record_type) if isinstance(record_type, str) else None
+            if kind is not None and isinstance(record_id, str):
+                translated["record_id"] = alias_map.to_canonical(kind, record_id)
+            return translated
+
+        if tool_name == SUBMIT_RECOMMENDATION:
+            request_id = translated.get("request_id")
+            if isinstance(request_id, str):
+                translated["request_id"] = alias_map.to_canonical(AliasKind.REQUEST, request_id)
+            findings = translated.get("findings")
+            if isinstance(findings, (list, tuple)):
+                translated["findings"] = [self._translate_finding(f) for f in findings]
+            return translated
+
+        return translated
+
+    def _translate_finding(self, finding: Any) -> Any:
+        alias_map = self._alias_map
+        assert alias_map is not None
+        if not isinstance(finding, Mapping):
+            return finding
+        new = dict(finding)
+        refs = new.get("evidence_refs")
+        if isinstance(refs, (list, tuple)):
+            new["evidence_refs"] = [
+                alias_map.to_canonical(AliasKind.EVIDENCE, ref) if isinstance(ref, str) else ref
+                for ref in refs
+            ]
+        return new
 
     # -- handlers ---------------------------------------------------------- #
 

@@ -811,8 +811,62 @@ discovery disabled by default; 401 tests green, Ruff + format clean). New:
 `veylattice/discovery/{__init__,generator,detectors,findings,scan_store}.py`, the **pinned**
 `data/synthetic/{dataset,manifest}.json` artifacts, and three `tests/test_discovery_*.py`
 suites; `veylattice/config.py` gained the default-off `discovery_enabled` flag + discovery-DB
-path. No v1.1 fixtures/oracle/policy/docs changed; no DB migration. 5.5C–5.5F remain
-unimplemented. See §11.6–§11.8 for the owner decisions, document index and
+path. No v1.1 fixtures/oracle/policy/docs changed; no DB migration.
+
+**Checkpoint 5.5C (outbound privacy boundary) is ACCEPTED on `feat/proactive-discovery-v1.2`
+(6 Dec 2026).** The independent review first returned FAIL (four findings); after the fixes the
+independent re-review returned **PASS** and the owner accepted the checkpoint. Final local gates:
+Ruff + format clean, **552 passed** (357 core + 44 discovery + 151 privacy). Verified offline
+with a fake SDK client only — no paid call; a live re-proof under the gate is Phase 6 work.
+Delivered in owner-authorised sub-slices:
+- **5.5C.1 — approved-fact projections + in-memory typed aliases.** New
+  `veylattice/privacy/{__init__,aliasing,projections}.py` (positive-allowlist projections;
+  random ≥128-bit run-scoped typed `AliasMap`); `tests/test_privacy_{aliasing,projections}.py`
+  (**27 passed**). Pure primitives, not yet wired into `agent.py`/`tools.py`.
+- **5.5C.2 — inbound alias translator + receipt alias guard.** `tools.py` `ToolSession(alias_map)`
+  resolves `get_entity.record_id`/`submit_recommendation.request_id`/`findings[*].evidence_refs`
+  before dispatch (unknown/wrong-kind → `scope_denied`); `agent.py` `Investigator(alias_map_factory)`
+  rejects known alias tokens in persisted `summary`/`communication_draft` (→ VERIFICATION_FAILED);
+  new `veylattice/privacy/receipt.py`; `tests/test_privacy_inbound.py`. Both gated on an active
+  alias map → byte-identical to v1.1 when none bound. Focused run **174 passed** (new +
+  `test_tools`/`test_agent` regression); Ruff + format clean. Full suite not yet re-run.
+- **5.5C.3 — outbound projection wiring + last-outbound gate.** New
+  `veylattice/privacy/outbound_gate.py` (`OutboundGate` + `PrivacyGateError`/`privacy_blocked`).
+  `agent.py`: live first turn built from `project_case` (`_projected_user_message`); every
+  dispatched `ToolResult` projected via `project_tool_result` before it enters the transcript
+  (un-projectable → fail closed); gate enforced inside `AnthropicTransport.create_message` at the
+  final SDK body (`thinking` incl.), required at transport construction; provider responses
+  digest-registered; new `FailureReason.PRIVACY_BLOCKED`; `live_privacy_wiring(transport)` shares
+  the transport's own gate + `AliasMap` factory with the investigator. `ui.py` live branch +
+  `run_live_smoke` use it. `tests/test_privacy_outbound.py` (**13 passed**): fake-SDK IT-001 run
+  reaches `route_to_fulfilment` + VERIFIED receipt under the gate, canary-absence of canonical
+  ids/identities/request text, fail-closed paths, gate origin checks. Gated on the live
+  transport's gate → offline/sample/replay byte-identical to v1.1. Ruff + format clean.
+- **5.5C.4 — trace envelope + live-path privacy matrix.** New `veylattice/privacy/trace.py`
+  (frozen §4.8 fields; private capture vs separate `redacted_non_exact` export; fail-closed
+  sanitisation). `agent.py`: defaulted in-memory `InvestigationResult.privacy_trace` for gated
+  live runs only (none for offline/sample/replay or `privacy_blocked`); `AliasMap.canonical_values()`.
+  `tests/test_privacy_trace.py` + `tests/test_privacy_live_matrix.py`: all eight cases reach the
+  oracle outcome with VERIFIED receipts through gated approved facts, canaries absent from bodies
+  and traces, every live composition path gated regardless of `discovery_enabled`, no unfiltered
+  fallback, offline/sample/replay unchanged. No replay loader, no trace persistence/export to disk.
+- **Independent 5.5C review: FAIL (4 findings) → fixed, pending re-review.** Findings: (1) HIGH
+  live entrypoints could run without an engaged gate (`run_live_smoke` with a gateless transport
+  sent FIN-004's canonical id + injection; an unengaged gate passed everything); (2) HIGH the gate
+  ignored most kwargs (`thinking`, extra message fields); (3) HIGH trace exports deep-copied
+  arbitrary fields and dropped the canonical-id checks; (4) MEDIUM successful-result projections
+  did not reject unknown fields. Fixes: unengaged gate blocks everything; `Investigator` always
+  adopts a live transport's gate; live entrypoints `require_gate=True`; strict validation of all
+  eight kwargs incl. nested tool schemas; allowlist-rebuilt, re-validated trace captures/exports
+  with required `forbidden_values` + canonical-id-shape check; exact-field projections. Each
+  finding has a reproducing regression test; nine Phase-3 transport tests now engage the gate and
+  the gateless `run_live_smoke` test was replaced by a fail-closed test (see CHANGELOG).
+- **Re-review: PASS — 5.5C accepted.** All four findings confirmed resolved. README updated
+  (feature-branch status, accepted privacy capabilities, 552 tests); `AGENTS.md` gained the
+  mandatory Public Repository Safety section (referenced from `CLAUDE.md`).
+- **Next:** 5.5D investigation bridge — not started; awaits owner authorisation.
+
+5.5D–5.5F remain unimplemented. See §11.6–§11.8 for the owner decisions, document index and
 roadmap; §11.9 for the design-review decisions; **§11.10 for the design-review acceptance and
 the updated baseline; §11.11 for CI confirmation, the 5.5A freeze and the extension branch.**
 

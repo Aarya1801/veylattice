@@ -46,6 +46,7 @@ from .agent import (
     InvestigationResult,
     Investigator,
     build_live_transport,
+    live_privacy_wiring,
 )
 from .approvals import (
     ACTION_DESCRIPTIONS,
@@ -598,7 +599,23 @@ def _select_investigator(
     if not key:
         return _DisabledInvestigator(), False, _LIVE_KEY_MISSING_REASON
     transport = build_transport(key, model=model)
-    return Investigator(transport, repository, model=model), True, ""
+    # Always-on live privacy boundary: the investigator shares the transport's own
+    # last-outbound gate + per-run alias map, so projection/aliasing/gate can never
+    # disagree with the transport (PRIVACY §5; ARCHITECTURE §4.9). ``require_gate``
+    # makes a gateless transport fail closed (PRIVACY_BLOCKED, zero calls).
+    gate, factory = live_privacy_wiring(transport)
+    return (
+        Investigator(
+            transport,
+            repository,
+            model=model,
+            alias_map_factory=factory,
+            gate=gate,
+            require_gate=True,
+        ),
+        True,
+        "",
+    )
 
 
 @st.cache_resource(show_spinner=False)

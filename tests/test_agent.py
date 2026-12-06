@@ -805,6 +805,28 @@ class _FakeClient:
         self.messages = _FakeMessages(response, raises)
 
 
+def _engaged_create(transport, request: ModelRequest, *, timeout_s: float):
+    """Call ``create_message`` with the transport's gate engaged for exactly ``request``.
+
+    Since 5.5C an unengaged live gate blocks every body (no pass-through). These tests
+    exercise SDK plumbing, so they approve the exact request they send — as the
+    investigator does for a real run — and the strict gate still validates every kwarg.
+    """
+    gate = transport.gate
+    gate.begin_run(
+        system=request.system,
+        tools=request.tools,
+        model=request.model,
+        max_tokens=request.max_tokens,
+    )
+    for message in request.messages:
+        if message["role"] == "user":
+            gate.register_app_blocks(message["content"])
+        else:
+            gate.register_provider_response(message["content"])
+    return transport.create_message(request, timeout_s=timeout_s)
+
+
 def _sdk_exception(name: str) -> Exception:
     """A real SDK exception instance built via __new__ (its __init__ needs a
     response object the installed SDK cannot construct without httpx)."""
@@ -856,7 +878,7 @@ def test_transport_forwards_tools_and_tool_result_messages(repo: FixtureReposito
     client = _FakeClient(response=response_msg)
     transport = agent.AnthropicTransport(client)
 
-    resp = transport.create_message(request, timeout_s=42.0)
+    resp = _engaged_create(transport, request, timeout_s=42.0)
 
     kw = client.messages.calls[0]
     assert kw["model"] == "claude-haiku-5-5"
@@ -885,7 +907,7 @@ def test_transport_normalises_response_and_drops_thinking() -> None:
     msg = _FakeMessage(content=content, usage=usage)
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
 
-    resp = transport.create_message(ModelRequest("claude-haiku-5-5", "S", (), ()), timeout_s=10.0)
+    resp = _engaged_create(transport, ModelRequest("claude-haiku-5-5", "S", (), ()), timeout_s=10.0)
 
     # The thinking block is dropped (no hidden reasoning surfaced or stored).
     assert len(resp.content) == 2
@@ -905,7 +927,7 @@ def test_transport_thinking_is_overridable() -> None:
     msg = _FakeMessage(content=[_Blk(type="text", text="done")], stop_reason="end_turn")
     client = _FakeClient(response=msg)
     transport = agent.AnthropicTransport(client, thinking={"type": "enabled", "budget_tokens": 512})
-    transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+    _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
     assert client.messages.calls[0]["thinking"] == {"type": "enabled", "budget_tokens": 512}
 
 
@@ -937,14 +959,14 @@ def test_provider_error_classification(exc_name: str, expected_transient: bool) 
     client = _FakeClient(raises=_sdk_exception(exc_name))
     transport = agent.AnthropicTransport(client)
     with pytest.raises(TransportError) as excinfo:
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
     assert excinfo.value.transient is expected_transient
 
 
 def test_unknown_exception_is_classified_permanent() -> None:
     transport = agent.AnthropicTransport(_FakeClient(raises=ValueError("unexpected")))
     with pytest.raises(TransportError) as excinfo:
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
     assert excinfo.value.transient is False
 
 
@@ -999,17 +1021,23 @@ def test_run_live_smoke_requires_key_without_transport() -> None:
         agent.run_live_smoke("IT-001")
 
 
-def test_run_live_smoke_offline_with_injected_transport(repo: FixtureRepository) -> None:
+def test_run_live_smoke_fails_closed_with_a_gateless_transport(repo: FixtureRepository) -> None:
+    # v1.2 (5.5C review finding 1): run_live_smoke is a live entrypoint, so a transport
+    # that does not enforce the outbound privacy gate must fail closed with zero model
+    # calls — never run the v1.1 unfiltered payload. (The smoke-report rendering is now
+    # covered through a gated fake SDK in tests/test_privacy_live_matrix.py.)
     request = repo.get_request("IT-001")
-    transport = CallableTransport(Reactive(request))
-    result = agent.run_live_smoke("IT-001", transport=transport)
-    assert result.succeeded
-    report = agent.format_smoke_report(result)
-    assert "SUCCEEDED" in report
-    assert "verification_status=verified" in report
-    assert "get_policy" in report and "submit_recommendation" in report
-    assert "estimated_cost_usd=" in report
-    assert "token usage" in report
+    calls: list = []
+
+    def responder(req):
+        calls.append(req)
+        return Reactive(request)(req)
+
+    result = agent.run_live_smoke("IT-001", transport=CallableTransport(responder))
+    assert not result.succeeded
+    assert result.failure.reason is FailureReason.PRIVACY_BLOCKED
+    assert calls == [] and result.model_attempts == 0
+    assert "FAILED" in agent.format_smoke_report(result)
 
 
 # =========================================================================== #
@@ -1240,21 +1268,21 @@ def test_duplicate_tool_use_ids_rejected_at_sdk_adapter() -> None:
     msg = _FakeMessage(content=content)
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
     with pytest.raises(agent.MalformedResponseError):
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
 
 
 def test_unsupported_block_rejected_at_sdk_adapter() -> None:
     msg = _FakeMessage(content=[_Blk(type="image", id="x")])
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
     with pytest.raises(agent.MalformedResponseError):
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
 
 
 def test_non_mapping_tool_input_rejected_at_sdk_adapter() -> None:
     msg = _FakeMessage(content=[_Blk(type="tool_use", id="t1", name="get_policy", input="oops")])
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
     with pytest.raises(agent.MalformedResponseError):
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
 
 
 @pytest.mark.parametrize("bad_value", [-1, "5", True, 1.5])
@@ -1263,7 +1291,7 @@ def test_malformed_usage_rejected_at_sdk_adapter(bad_value) -> None:
     msg = _FakeMessage(content=content, usage=_FakeUsage(input_tokens=bad_value))
     transport = agent.AnthropicTransport(_FakeClient(response=msg))
     with pytest.raises(agent.MalformedResponseError):
-        transport.create_message(ModelRequest("m", "s", (), ()), timeout_s=5.0)
+        _engaged_create(transport, ModelRequest("m", "s", (), ()), timeout_s=5.0)
 
 
 def test_malformed_response_through_adapter_fails_run(repo: FixtureRepository) -> None:

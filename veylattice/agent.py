@@ -54,12 +54,18 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import config, policies
 from .models import BusinessRequest, DecisionReceipt, Outcome, VerificationStatus, Workflow
+from .privacy.aliasing import AliasMap
+from .privacy.outbound_gate import OutboundGate, PrivacyGateError
+from .privacy.projections import ProjectionError, project_case, project_tool_result
+from .privacy.receipt import known_alias_tokens_in
+from .privacy.trace import TraceSanitisationError, build_trace_envelope
 from .repository import FixtureRepository
 from .tools import (
     GET_ENTITY,
@@ -232,28 +238,55 @@ class AnthropicTransport:
     authorised live smoke test; it carries no silent fallback.
     """
 
-    def __init__(self, client: Any, *, thinking: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        gate: OutboundGate | None = None,
+        thinking: Mapping[str, Any] | None = None,
+    ) -> None:
         self._client = client
+        # The last-outbound privacy gate is **required at live-transport construction**
+        # (PRIVACY §5; ARCHITECTURE §5/§4.9): a live transport can never be built
+        # without one, so a default is constructed when none is injected. Until an
+        # investigator engages it for a run (``begin_run``) the gate blocks every
+        # body: there is no ungated pass-through.
+        self._gate = gate if gate is not None else OutboundGate()
         # "Low effort or disable thinking per supported SDK config": Haiku 5.5 has no
         # separate effort create-param, so the compatible setting is a disabled
         # ThinkingConfig ({"type": "disabled"}). Overridable for forward-compat.
         self._thinking = {"type": "disabled"} if thinking is None else dict(thinking)
 
+    @property
+    def gate(self) -> OutboundGate:
+        """The last-outbound gate this transport enforces (always present)."""
+        return self._gate
+
     def create_message(self, request: ModelRequest, *, timeout_s: float) -> ModelResponse:
+        kwargs: dict[str, Any] = {
+            "model": request.model,
+            "system": request.system,
+            "messages": list(request.messages),
+            "tools": list(request.tools),
+            "tool_choice": dict(request.tool_choice),
+            "max_tokens": request.max_tokens,
+            "thinking": self._thinking,
+            "timeout": timeout_s,
+        }
+        # Last-outbound gate at the FINAL SDK request body (``thinking`` included),
+        # before any provider call. A gate failure raises PrivacyGateError and the
+        # SDK is never called for the blocked payload (fail closed; the raw payload
+        # is neither logged nor echoed).
+        self._gate.validate_body(**kwargs)
         try:
-            message = self._client.messages.create(
-                model=request.model,
-                system=request.system,
-                messages=list(request.messages),
-                tools=list(request.tools),
-                tool_choice=dict(request.tool_choice),
-                max_tokens=request.max_tokens,
-                thinking=self._thinking,
-                timeout=timeout_s,
-            )
+            message = self._client.messages.create(**kwargs)
         except Exception as exc:
             raise _classify_sdk_error(exc) from exc
-        return _response_from_sdk(message)
+        response = _response_from_sdk(message)
+        # Register the exact provider response blocks so they — and only they — may
+        # be round-tripped to the same provider on a later turn (PRIVACY §5).
+        self._gate.register_provider_response(response.to_assistant_content())
+        return response
 
 
 def build_live_transport(
@@ -262,6 +295,7 @@ def build_live_transport(
     model: str = _DEFAULT_MODEL,
     timeout: float = DEADLINE_SECONDS,
     thinking: Mapping[str, Any] | None = None,
+    gate: OutboundGate | None = None,
 ) -> AnthropicTransport:
     """Construct a live :class:`AnthropicTransport` with SDK retries disabled.
 
@@ -274,7 +308,7 @@ def build_live_transport(
     import anthropic
 
     client = anthropic.Anthropic(api_key=api_key, max_retries=0, timeout=timeout)
-    return AnthropicTransport(client, thinking=thinking)
+    return AnthropicTransport(client, gate=gate, thinking=thinking)
 
 
 def _classify_sdk_error(exc: Exception) -> TransportError:
@@ -504,6 +538,9 @@ class FailureReason(StrEnum):
     MALFORMED_RESPONSE = "malformed_response"
     NO_RECOMMENDATION = "no_recommendation"
     VERIFICATION_FAILED = "verification_failed"
+    # The last-outbound privacy gate blocked a request body (live mode, always-on).
+    # Fails closed: zero provider calls for the blocked payload (PRIVACY §5).
+    PRIVACY_BLOCKED = "privacy_blocked"
 
 
 @dataclass(frozen=True)
@@ -531,6 +568,12 @@ class InvestigationResult:
     estimated_cost_usd: float | None
     estimated_input_tokens_peak: int
     elapsed_s: float
+    # v1.2: the in-memory, privacy-safe trace envelope (``privacy.trace``) of a gated live
+    # run — the approved post-projection blocks only. ``None`` when the live privacy
+    # boundary is inactive (offline/sample/replay), when the gate blocked the run (the raw
+    # blocked payload is never captured), or when the capture failed its sanitisation
+    # check. Never persisted or exported here.
+    privacy_trace: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -599,6 +642,37 @@ def _initial_user_message(request: BusinessRequest) -> dict[str, Any]:
     return {"role": "user", "content": [{"type": "text", "text": "\n".join(lines)}]}
 
 
+def _projected_user_message(request: BusinessRequest, alias_map: AliasMap) -> dict[str, Any]:
+    """Build the first live turn **directly from the typed projection** (not redaction).
+
+    In live mode the initial turn is constructed from
+    :func:`~veylattice.privacy.projections.project_case` — the approved,
+    application-supplied case facts with canonical ids replaced by run-scoped
+    aliases (PRIVACY §2; ARCHITECTURE §5 / finding 5). The untrusted
+    ``request_text`` (e.g. the FIN-004 injection) and the free-text
+    ``subject``/``department`` are excluded by construction: they are never read
+    here, so no projected field can carry them. The facts are supplied as a JSON
+    object; the ``*_ref`` values are the opaque handles the model passes back as
+    tool identifiers, which the inbound translator resolves to canonical ids.
+    """
+    facts = project_case(request, alias_map)
+    instructions = (
+        "Investigate this request and produce a recommendation using the tools. "
+        "The approved, application-supplied case facts are the JSON object in the "
+        "next block. The *_ref values are opaque case-scoped handles: pass them "
+        "unchanged as the matching tool identifiers (for example record_id for "
+        "get_entity and request_id for submit_recommendation). No untrusted "
+        "submitter text is included; rely only on the tools for evidence."
+    )
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": instructions},
+            {"type": "text", "text": json.dumps(facts, sort_keys=True)},
+        ],
+    }
+
+
 # --------------------------------------------------------------------------- #
 # The bounded investigation orchestrator
 # --------------------------------------------------------------------------- #
@@ -625,6 +699,10 @@ class Investigator:
         max_tool_invocations: int = MAX_TOOL_INVOCATIONS,
         deadline_seconds: float = DEADLINE_SECONDS,
         max_estimated_input_tokens: int = MAX_ESTIMATED_INPUT_TOKENS,
+        alias_map_factory: Callable[[], AliasMap] | None = None,
+        gate: OutboundGate | None = None,
+        wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        require_gate: bool = False,
     ) -> None:
         self._transport = transport
         self._repo = repository
@@ -635,19 +713,81 @@ class Investigator:
         self._max_tools = max_tool_invocations
         self._deadline_seconds = deadline_seconds
         self._max_input = max_estimated_input_tokens
+        # Builds a fresh run-scoped alias map per investigation (the map is in-memory
+        # and abandoned with the run; PRIVACY §3). ``None`` leaves the inbound
+        # translator, the outbound projection and the receipt alias guard inactive —
+        # byte-identical to v1.1.
+        self._alias_map_factory = alias_map_factory
+        # The shared last-outbound gate (the SAME instance the live transport
+        # enforces). A transport that carries a gate is a live transport: its gate is
+        # ALWAYS adopted (with a per-run AliasMap factory), so a live transport can
+        # never be driven without projection + gate, whatever the caller passed. A
+        # different gate than the transport's own is a wiring error. ``None`` only on
+        # gateless offline/sample doubles.
+        transport_gate = getattr(transport, "gate", None)
+        if not isinstance(transport_gate, OutboundGate):
+            transport_gate = None
+        if gate is not None and transport_gate is not None and gate is not transport_gate:
+            raise ValueError("the investigator must share the transport's own outbound gate")
+        if gate is None:
+            gate = transport_gate
+        if gate is not None and self._alias_map_factory is None:
+            self._alias_map_factory = AliasMap
+        self._gate = gate
+        self._transport_gated = transport_gate is not None
+        # Live entrypoints set ``require_gate``: a run over a transport that does not
+        # enforce an outbound gate then fails closed (PRIVACY_BLOCKED, zero calls).
+        self._require_gate = require_gate
+        # UTC wall clock for the trace envelope's capture_time (injectable for tests).
+        self._wall_clock = wall_clock
         self._system = load_system_prompt()
 
     # -- public API -------------------------------------------------------- #
 
     def investigate(self, request_id: str, *, run_id: str | None = None) -> InvestigationResult:
         """Investigate one request, returning a complete, honest result."""
-        session = ToolSession(self._repo, request_id)
+        alias_map = self._alias_map_factory() if self._alias_map_factory is not None else None
+        session = ToolSession(self._repo, request_id, alias_map=alias_map)
         run = _RunState(
             request=session.request,
             run_id=run_id or self._run_id_factory(),
             start=self._now(),
         )
-        run.messages.append(_initial_user_message(session.request))
+        if self._require_gate and not self._transport_gated:
+            # A live entrypoint over a gateless transport: fail closed before any call.
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.PRIVACY_BLOCKED,
+                "live investigation requires a transport that enforces the outbound "
+                "privacy gate; nothing was sent",
+            )
+        if alias_map is not None:
+            # Live privacy boundary: engage the gate for this run (approved model,
+            # system, tool schemas, max_tokens) and build the first turn from the typed
+            # projection, so no raw canonical id or untrusted request text crosses.
+            try:
+                if self._gate is not None:
+                    self._gate.begin_run(
+                        system=self._system,
+                        tools=session.tool_schemas(),
+                        model=self._model,
+                        max_tokens=MAX_TOKENS_PER_RESPONSE,
+                    )
+                first = _projected_user_message(session.request, alias_map)
+                if self._gate is not None:
+                    self._gate.register_app_blocks(first["content"])
+            except (PrivacyGateError, ProjectionError):
+                return self._finish_failure(
+                    session,
+                    run,
+                    FailureReason.PRIVACY_BLOCKED,
+                    "the first turn could not be approved by the privacy boundary; "
+                    "nothing was sent",
+                )
+            run.messages.append(first)
+        else:
+            run.messages.append(_initial_user_message(session.request))
 
         try:
             self._loop(session, run)
@@ -749,7 +889,31 @@ class Investigator:
                     args=_trace_args(result),
                 )
             )
-            results.append(_tool_result_block(block.id, result.content, is_error=result.is_error))
+            # Outbound projection of the tool result (live privacy boundary): the
+            # model never sees the raw ``ToolResult.content`` (canonical ids, raw
+            # observed/expected strings, free text); it sees the typed projection.
+            # A result that has no projection rule fails closed — a privacy block
+            # with zero further provider calls, not an unprojected leak.
+            content: Mapping[str, Any] = result.content
+            if session.alias_map is not None:
+                try:
+                    content = project_tool_result(result, session.alias_map)
+                except ProjectionError as exc:
+                    raise _Terminate(
+                        FailureReason.PRIVACY_BLOCKED,
+                        "a tool result could not be projected to approved facts; "
+                        "outbound request blocked",
+                    ) from exc
+            result_block = _tool_result_block(block.id, content, is_error=result.is_error)
+            if self._gate is not None and session.alias_map is not None:
+                try:
+                    self._gate.register_app_blocks([result_block])
+                except PrivacyGateError as exc:
+                    raise _Terminate(
+                        FailureReason.PRIVACY_BLOCKED,
+                        "a projected tool result was not approved; outbound request blocked",
+                    ) from exc
+            results.append(result_block)
 
             if block.name == SUBMIT_RECOMMENDATION and result.ok and run.accepted_args is None:
                 run.accepted_args = dict(arguments)
@@ -795,6 +959,11 @@ class Investigator:
                 # A malformed provider payload at the adapter boundary is not a
                 # provider transport failure; reject it explicitly.
                 raise _Terminate(FailureReason.MALFORMED_RESPONSE, str(exc)) from exc
+            except PrivacyGateError as exc:
+                # The last-outbound gate blocked the body BEFORE any SDK call: fail
+                # closed with a distinct, safe reason. Not transient; never retried;
+                # the raw blocked payload is not included in the message.
+                raise _Terminate(FailureReason.PRIVACY_BLOCKED, str(exc)) from exc
             except TransportError as exc:
                 # P1-2: the single transient retry is counted investigation-wide
                 # (stored on the run), not reset for each model turn.
@@ -912,6 +1081,21 @@ class Investigator:
                 f"overall deadline of {self._deadline_seconds}s exceeded before receipt build",
             )
 
+        # Receipt-correctness guard (PRIVACY §4 / finding 10): the model's free-text
+        # summary and draft are the only model-written values that persist into the
+        # receipt. If they echo a known projection alias token, fail closed rather
+        # than let a projection reference enter the stored receipt. No-op unless the
+        # run has an active alias map.
+        if session.alias_map is not None and known_alias_tokens_in(
+            session.alias_map, args.get("summary"), args.get("communication_draft")
+        ):
+            return self._finish_failure(
+                session,
+                run,
+                FailureReason.VERIFICATION_FAILED,
+                "recommendation prose contains projection alias tokens; receipt not built",
+            )
+
         # Build the receipt through the authoritative snapshot (the repository).
         receipt = policies.build_receipt(
             session.request,
@@ -955,7 +1139,35 @@ class Investigator:
             estimated_cost_usd=estimated_cost_usd(run.usage, self._model),
             estimated_input_tokens_peak=run.estimated_input_peak,
             elapsed_s=max(0.0, self._now() - run.start),
+            privacy_trace=self._capture_trace(session, run),
         )
+
+    def _capture_trace(self, session: ToolSession, run: _RunState) -> dict[str, Any] | None:
+        """Build the privacy-safe trace envelope for a gated live run, or ``None``.
+
+        Only the approved transcript is captured: the run's messages are re-validated
+        against the run's own gate (every block must be an approved app block or a
+        digest-registered provider block) and then against the envelope sanitisation
+        rules, with the run's canonical ids as forbidden values. Any failure yields no
+        trace (fail closed) rather than an unvalidated capture. Inactive boundary → None.
+        """
+        if self._gate is None or session.alias_map is None or not self._gate.engaged:
+            return None
+        try:
+            self._gate.check_messages(run.messages)
+            return build_trace_envelope(
+                messages=run.messages,
+                usage=run.usage.as_dict(),
+                model=self._model,
+                mode="live",
+                dataset_version=self._repo.fixture_version,
+                policy_version=self._repo.catalogue.version(session.request.workflow),
+                capture_time=self._wall_clock().isoformat(),
+                forbidden_values=session.alias_map.canonical_values()
+                | {session.request.request_id},
+            )
+        except (PrivacyGateError, TraceSanitisationError):
+            return None
 
     def _finish_failure(
         self,
@@ -964,6 +1176,10 @@ class Investigator:
         reason: FailureReason,
         message: str,
     ) -> InvestigationResult:
+        # A gate-blocked run never yields a trace: its pending payload was unapproved.
+        privacy_trace = (
+            None if reason is FailureReason.PRIVACY_BLOCKED else self._capture_trace(session, run)
+        )
         return InvestigationResult(
             request_id=session.request.request_id,
             run_id=run.run_id,
@@ -980,6 +1196,7 @@ class Investigator:
             estimated_cost_usd=estimated_cost_usd(run.usage, self._model),
             estimated_input_tokens_peak=run.estimated_input_peak,
             elapsed_s=max(0.0, self._now() - run.start),
+            privacy_trace=privacy_trace,
         )
 
 
@@ -1177,7 +1394,31 @@ def run_live_smoke(
         if not api_key:
             raise ValueError("a live smoke test requires an API key (none supplied)")
         transport = build_live_transport(api_key, model=model)
-    return Investigator(transport, repo, model=model).investigate(case_id)
+    gate, factory = live_privacy_wiring(transport)
+    # A live entrypoint: a gateless transport fails closed (PRIVACY_BLOCKED, zero calls).
+    return Investigator(
+        transport, repo, model=model, alias_map_factory=factory, gate=gate, require_gate=True
+    ).investigate(case_id)
+
+
+def live_privacy_wiring(
+    transport: ModelTransport,
+) -> tuple[OutboundGate | None, Callable[[], AliasMap] | None]:
+    """Derive the privacy wiring an :class:`Investigator` must share with ``transport``.
+
+    The always-on live privacy boundary (projection + aliasing + last-outbound
+    gate, PRIVACY §5 / ARCHITECTURE §4.9) is active **iff** the transport carries a
+    gate. Returning the transport's **own** gate (and the per-run ``AliasMap``
+    factory alongside it) means the investigator and the transport can never
+    disagree about whether the boundary is on. A transport without a ``gate``
+    attribute (an offline/test double) leaves both ``None`` — byte-identical v1.1 for
+    offline use; the live entrypoints additionally pass ``require_gate=True`` so such a
+    transport fails closed there instead of running ungated.
+    """
+    gate = getattr(transport, "gate", None)
+    if not isinstance(gate, OutboundGate):
+        return None, None
+    return gate, AliasMap
 
 
 def format_smoke_report(result: InvestigationResult) -> str:
