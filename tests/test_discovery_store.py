@@ -5,6 +5,7 @@ upsert-by-fingerprint idempotency, scan membership, filtered reads, and the
 ``discovery_enabled`` flag default (off) — the v1.1 regression guarantee.
 """
 
+import dataclasses
 import sqlite3
 
 import pytest
@@ -12,6 +13,9 @@ import pytest
 from veylattice import config
 from veylattice.discovery import detectors, generator
 from veylattice.discovery.scan_store import (
+    DISCOVERY_SCHEMA_VERSION,
+    BindingConflictError,
+    CaseBinding,
     DatasetConflictError,
     FindingIntegrityError,
     IncompatibleDiscoveryDatabaseError,
@@ -38,7 +42,8 @@ def scanned():
 def test_open_creates_and_verifies_schema(tmp_path) -> None:
     path = tmp_path / "discovery.db"
     conn = open_discovery_database(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    # Schema version 2 since 5.5D (adds generated_case_bindings).
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == DISCOVERY_SCHEMA_VERSION == 2
     conn.close()
     # Reopening an existing valid database verifies and succeeds.
     conn2 = open_discovery_database(path)
@@ -289,9 +294,10 @@ def test_reg_finding3_structurally_incompatible_db_rejected(tmp_path) -> None:
         CREATE TABLE scans (id INTEGER PRIMARY KEY);
         CREATE TABLE findings (id INTEGER PRIMARY KEY);
         CREATE TABLE scan_findings (id INTEGER PRIMARY KEY);
+        CREATE TABLE generated_case_bindings (id INTEGER PRIMARY KEY);
         """
     )
-    conn.execute(f"PRAGMA user_version = {1}")
+    conn.execute(f"PRAGMA user_version = {DISCOVERY_SCHEMA_VERSION}")
     conn.commit()
     conn.close()
     with pytest.raises(IncompatibleDiscoveryDatabaseError):
@@ -307,3 +313,90 @@ def test_discovery_flag_parsing() -> None:
     assert (
         config.load_settings({"VEYLATTICE_DISCOVERY_ENABLED": "maybe"}).discovery_enabled is False
     )
+
+
+# -- 5.5D: schema v2 + generated-case bindings ----------------------------- #
+
+
+_V1_SCHEMA = """
+CREATE TABLE datasets (
+    dataset_version TEXT PRIMARY KEY, version_label TEXT NOT NULL,
+    generator_version TEXT NOT NULL, content_hash TEXT NOT NULL, seed INTEGER NOT NULL,
+    reference_date TEXT NOT NULL, record_counts TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE scans (
+    scan_id TEXT PRIMARY KEY,
+    dataset_version TEXT NOT NULL REFERENCES datasets(dataset_version),
+    detector_id TEXT NOT NULL, detector_version TEXT NOT NULL, started_at TEXT NOT NULL,
+    finding_count INTEGER NOT NULL
+);
+CREATE TABLE findings (
+    finding_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,
+    dataset_version TEXT NOT NULL REFERENCES datasets(dataset_version),
+    detector_id TEXT NOT NULL, detector_version TEXT NOT NULL, domain TEXT NOT NULL,
+    category TEXT NOT NULL, stable_source_key TEXT NOT NULL, supported INTEGER NOT NULL,
+    first_scan_id TEXT NOT NULL REFERENCES scans(scan_id), payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE scan_findings (
+    scan_id TEXT NOT NULL REFERENCES scans(scan_id),
+    finding_id TEXT NOT NULL REFERENCES findings(finding_id),
+    PRIMARY KEY (scan_id, finding_id)
+);
+"""
+
+
+def test_version_1_discovery_database_is_rejected_unmodified(tmp_path) -> None:
+    """A 5.5B (v1) discovery DB is rejected before any write, never migrated."""
+    path = tmp_path / "v1.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(_V1_SCHEMA)
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    with pytest.raises(IncompatibleDiscoveryDatabaseError, match="schema version 1"):
+        open_discovery_database(path)
+    assert path.read_bytes() == before
+
+
+def _binding(finding, **overrides) -> CaseBinding:
+    values = {
+        "request_id": "DSC-FIN-" + "a" * 32,
+        "finding_id": finding.finding_id,
+        "fingerprint": finding.fingerprint,
+        "dataset_version": finding.dataset_version,
+        "snapshot_version": "b" * 16,
+        "workflow": "finance",
+    }
+    values.update(overrides)
+    return CaseBinding(**values)
+
+
+def test_record_binding_is_idempotent_and_never_overwrites(scanned) -> None:
+    dataset, findings = scanned
+    store = ScanStore.open(":memory:")
+    store.record_scan(dataset, findings, detector_id=DID, detector_version=DV)
+    binding = _binding(findings[0])
+    assert store.record_binding(binding) is True
+    assert store.record_binding(binding) is False  # identical: idempotent
+    for changed in (
+        {"snapshot_version": "c" * 16},
+        {"fingerprint": "0" * 64},
+        {"request_id": "DSC-FIN-" + "c" * 32},  # same finding, other request
+        {"finding_id": findings[1].finding_id},  # same request, other finding
+    ):
+        with pytest.raises(BindingConflictError):
+            store.record_binding(dataclasses.replace(binding, **changed))
+    assert store.list_bindings() == (binding,)
+    assert store.get_binding(binding.request_id) == binding
+    assert store.get_binding_for_finding(binding.finding_id) == binding
+
+
+def test_binding_requires_a_stored_finding(scanned) -> None:
+    dataset, findings = scanned
+    store = ScanStore.open(":memory:")
+    store.register_dataset(dataset)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_binding(_binding(findings[0]))  # FK: finding not persisted
+    assert store.list_bindings() == ()

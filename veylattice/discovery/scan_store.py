@@ -7,12 +7,18 @@ the untouched v1.1 ``repository.open_database``. The v1.1 runtime database is ne
 opened, migrated or touched here (ARCHITECTURE §4.6).
 
 Frozen tables (ARCHITECTURE §7.3): an immutable ``datasets`` registry, a ``scans``
-event log, an immutable ``findings`` table (upserted by fingerprint), and a
-``scan_findings`` membership table. There is deliberately **no alias table** (aliases
-are in-memory per run, introduced at 5.5C) and **no generated-case binding table**
-yet (added at 5.5D). Findings are immutable: a re-scan records a new ``scan_id`` and
-new membership rows but never rewrites an existing finding, because a changed dataset
+event log, an immutable ``findings`` table (upserted by fingerprint), a
+``scan_findings`` membership table and (5.5D) the unique, immutable
+``generated_case_bindings`` (``finding_id <-> request_id <-> dataset_version`` plus the
+snapshot version). There is deliberately **no alias table** (aliases are in-memory per
+run, PRIVACY §3). Findings are immutable: a re-scan records a new ``scan_id`` and new
+membership rows but never rewrites an existing finding, because a changed dataset
 version yields a new fingerprint and therefore a new finding identity (finding 8).
+
+Schema version 2 (5.5D) adds the binding table. A version-1 (5.5B) discovery database
+is **rejected unmodified** rather than migrated: it cannot hold a generated case
+(bindings did not exist), so its scan state is fully re-derivable from the pinned
+dataset.
 """
 
 from __future__ import annotations
@@ -29,7 +35,7 @@ from . import generator
 from .findings import Finding, compute_fingerprint, derive_finding_id
 from .generator import GeneratedDataset
 
-DISCOVERY_SCHEMA_VERSION = 1
+DISCOVERY_SCHEMA_VERSION = 2
 
 DISCOVERY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS datasets (
@@ -72,9 +78,21 @@ CREATE TABLE IF NOT EXISTS scan_findings (
     finding_id TEXT NOT NULL REFERENCES findings(finding_id),
     PRIMARY KEY (scan_id, finding_id)
 );
+
+CREATE TABLE IF NOT EXISTS generated_case_bindings (
+    request_id       TEXT PRIMARY KEY,
+    finding_id       TEXT NOT NULL UNIQUE REFERENCES findings(finding_id),
+    fingerprint      TEXT NOT NULL,
+    dataset_version  TEXT NOT NULL REFERENCES datasets(dataset_version),
+    snapshot_version TEXT NOT NULL,
+    workflow         TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
 """
 
-_OUR_TABLES: frozenset[str] = frozenset({"datasets", "scans", "findings", "scan_findings"})
+_OUR_TABLES: frozenset[str] = frozenset(
+    {"datasets", "scans", "findings", "scan_findings", "generated_case_bindings"}
+)
 
 
 class DiscoveryStoreError(Exception):
@@ -96,6 +114,47 @@ class DatasetConflictError(DiscoveryStoreError):
     A dataset version is immutable: the same version must always describe the same
     bytes. A mismatch is an integrity error, never a silent overwrite.
     """
+
+
+class BindingConflictError(DiscoveryStoreError):
+    """Raised when a generated-case binding conflicts with an existing one.
+
+    A binding is immutable. Recording one whose ``request_id`` or ``finding_id``
+    already exists with **any** different immutable field is a collision / corrupt
+    binding: it is never overwritten, rebound or silently accepted (ARCHITECTURE
+    §4.4/§4.6, finding 7).
+    """
+
+
+@dataclass(frozen=True)
+class CaseBinding:
+    """The durable generated-case binding (routing authority, ARCHITECTURE §4.6).
+
+    ``request_id`` (the main-DB ``requests`` primary key) <-> ``finding_id`` <->
+    ``dataset_version``, plus the finding ``fingerprint``, the generated
+    ``snapshot_version`` (the receipt's ``fixture_version``) and the ``workflow``.
+    """
+
+    request_id: str
+    finding_id: str
+    fingerprint: str
+    dataset_version: str
+    snapshot_version: str
+    workflow: str
+
+
+_BINDING_FIELDS: tuple[str, ...] = (
+    "request_id",
+    "finding_id",
+    "fingerprint",
+    "dataset_version",
+    "snapshot_version",
+    "workflow",
+)
+
+
+def _binding_from_row(row: sqlite3.Row) -> CaseBinding:
+    return CaseBinding(**{name: row[name] for name in _BINDING_FIELDS})
 
 
 class FindingIntegrityError(DiscoveryStoreError):
@@ -188,6 +247,25 @@ _SCHEMA_SPEC: dict[str, _TableSpec] = {
             }
         ),
     ),
+    "generated_case_bindings": _TableSpec(
+        columns={
+            "request_id": ("TEXT", True),
+            "finding_id": ("TEXT", True),
+            "fingerprint": ("TEXT", True),
+            "dataset_version": ("TEXT", True),
+            "snapshot_version": ("TEXT", True),
+            "workflow": ("TEXT", True),
+            "created_at": ("TEXT", True),
+        },
+        pk=frozenset({"request_id"}),
+        unique=frozenset({frozenset({"finding_id"})}),
+        foreign_keys=frozenset(
+            {
+                (("finding_id",), "findings", ("finding_id",)),
+                (("dataset_version",), "datasets", ("dataset_version",)),
+            }
+        ),
+    ),
 }
 
 
@@ -211,7 +289,7 @@ def initialise_discovery_schema(conn: sqlite3.Connection) -> None:
 def _has_our_tables(conn: sqlite3.Connection) -> bool:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
-        "('datasets','scans','findings','scan_findings')"
+        "('datasets','scans','findings','scan_findings','generated_case_bindings')"
     ).fetchall()
     return len(rows) > 0
 
@@ -650,3 +728,89 @@ class ScanStore:
                 (dataset_version,),
             ).fetchall()
         return tuple(rows)
+
+    def get_dataset_content_hash(self, dataset_version: str) -> str | None:
+        """The registered content hash for a dataset version (``None`` if unregistered)."""
+        row = self._conn.execute(
+            "SELECT content_hash FROM datasets WHERE dataset_version = ?", (dataset_version,)
+        ).fetchone()
+        return None if row is None else row["content_hash"]
+
+    # -- generated-case bindings (5.5D) ------------------------------------ #
+
+    def get_binding(self, request_id: str) -> CaseBinding | None:
+        row = self._conn.execute(
+            "SELECT * FROM generated_case_bindings WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        return None if row is None else _binding_from_row(row)
+
+    def get_binding_for_finding(self, finding_id: str) -> CaseBinding | None:
+        row = self._conn.execute(
+            "SELECT * FROM generated_case_bindings WHERE finding_id = ?", (finding_id,)
+        ).fetchone()
+        return None if row is None else _binding_from_row(row)
+
+    def list_bindings(self) -> tuple[CaseBinding, ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM generated_case_bindings ORDER BY request_id"
+        ).fetchall()
+        return tuple(_binding_from_row(row) for row in rows)
+
+    def record_binding(self, binding: CaseBinding) -> bool:
+        """Record an immutable binding; return ``True`` if newly written.
+
+        Never ``INSERT OR IGNORE`` and never an overwrite: an existing row under the
+        same ``request_id`` **or** ``finding_id`` must equal ``binding`` on every
+        immutable field (idempotent, returns ``False``); any difference raises
+        :class:`BindingConflictError`. A concurrent writer that wins the insert race is
+        resolved by the same equality check after the PK/UNIQUE conflict.
+        """
+        existing = self._existing_bindings(binding)
+        if existing:
+            self._require_equal(existing, binding)
+            return False
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO generated_case_bindings
+                    (request_id, finding_id, fingerprint, dataset_version,
+                     snapshot_version, workflow, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    binding.request_id,
+                    binding.finding_id,
+                    binding.fingerprint,
+                    binding.dataset_version,
+                    binding.snapshot_version,
+                    binding.workflow,
+                    _utc_now(),
+                ),
+            )
+            self._conn.commit()
+        except sqlite3.IntegrityError:
+            self._conn.rollback()
+            existing = self._existing_bindings(binding)
+            if not existing:
+                raise  # an unrelated integrity failure (e.g. FK): never concealed
+            self._require_equal(existing, binding)
+            return False
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return True
+
+    def _existing_bindings(self, binding: CaseBinding) -> list[CaseBinding]:
+        rows = self._conn.execute(
+            "SELECT * FROM generated_case_bindings WHERE request_id = ? OR finding_id = ?",
+            (binding.request_id, binding.finding_id),
+        ).fetchall()
+        return [_binding_from_row(row) for row in rows]
+
+    @staticmethod
+    def _require_equal(existing: list[CaseBinding], binding: CaseBinding) -> None:
+        if any(row != binding for row in existing):
+            raise BindingConflictError(
+                f"binding for request {binding.request_id!r} / finding "
+                f"{binding.finding_id!r} conflicts with an existing binding (collision)"
+            )

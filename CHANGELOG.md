@@ -1,16 +1,128 @@
 # Changelog
 ## Unreleased
-### Phase 5.5C accepted — independent re-review PASS (2026-12-06)
-The independent re-review confirms all four findings below are resolved and **accepts
-checkpoint 5.5C** (sub-slices 5.5C.1–5.5C.4 plus these fixes): projection confidentiality
-and fail-closed schema drift, alias translation and scope enforcement, the final SDK gate and
-bypass resistance, receipt canonical authority, trace/export safety, gated live entry points
-and legacy compatibility. Final local gates: Ruff lint + format clean, **552 passed** (357 core
-+ 44 discovery + 151 privacy). The boundary is verified **offline** (fake SDK client) only; a
-live re-proof under the gate is Phase 6 work. Docs: `README.md` updated from `main`'s public
-README with clearly labelled feature-branch status and the accepted privacy capabilities;
-`AGENTS.md` gains the mandatory **Public Repository Safety** section, referenced from
-`CLAUDE.md`.
+### Phase 5.5D review fixes — independent review FAIL → three findings resolved → re-review PASS (2026-12-06, ACCEPTED)
+The independent review of 5.5D returned **FAIL** with three findings, each reproduced by an
+offline adversarial probe. Only those three were fixed (offline only, no paid call). The
+independent re-review then returned **PASS** and the owner **accepted** checkpoint 5.5D on
+2026-12-06.
+
+1. **HIGH — generated live investigations could bypass the privacy gate.** `DiscoveryService`
+   accepted `mode="live"` with an arbitrary investigator factory, so an ungated transport
+   received the canonical request id and a `DSCINV-*` id. Live mode is now **composed inside the
+   discovery service, never by the caller**: `mode="live"` refuses a caller-supplied factory and
+   requires `live_transport`; every generated case's investigator is built with the existing
+   enforcement — `agent.live_privacy_wiring` (the transport's own gate + per-run alias map) and
+   `Investigator(require_gate=True)` — exactly as UI live mode and `run_live_smoke`. A gateless
+   transport fails closed with `privacy_blocked` and zero provider calls. No parallel privacy
+   mechanism was added. `live_transport`/`live_model` are rejected outside live mode, and a
+   non-live service still requires an explicit factory.
+2. **MEDIUM — orphan-binding classification depended on dataset availability.** `reconcile()`
+   now checks that the binding's request row exists **before** any dataset/snapshot
+   verification, so a binding without a request row is always `orphan_binding` (confirmed
+   cross-DB corruption), never hidden as `unverifiable`.
+3. **MEDIUM — generated namespace validation omitted invoice history.** `DatasetSnapshot` now
+   requires every invoice-history `invoice_id`/`supplier_id` to be in the generated `DSC`
+   namespace, each history entry to reference a supplier present in the dataset, and each
+   `(invoice_id, supplier_id)` history pair to be unique. The reference fields of the other
+   records (purchase-order and invoice `supplier_id`, invoice `po_ref`) are namespace-checked
+   too, so no legacy fixture id (e.g. `INV-1042`, `SUP-014`, `PO-2081`) can enter a generated
+   case. The pinned dataset satisfies every constraint (unchanged).
+
+**Tests (net +11; full suite 632 passed, Ruff lint/format and `git diff --check` clean).** `tests/test_discovery_service.py`: `test_reg_finding1_*` (live mode refuses
+a caller factory; a gateless live transport → `privacy_blocked`, zero calls, request `FAILED`
+with only the safe reason persisted; strict live/non-live arguments) and
+`test_reg_finding2_*` (missing request row + unloaded dataset → `orphan_binding`, not
+`unverifiable`); `tests/test_generated_repository.py`: `test_reg_finding3_*` (history
+`INV-1042` / `SUP-014` / unknown supplier / duplicate pair rejected; legacy ids in PO/invoice
+reference fields rejected; pinned dataset accepted). Each was confirmed to fail with its fix
+reverted. **Changed existing tests (intended):** the gated alias-only live test now uses the
+new `mode="live", live_transport=…` composition; the earlier gateless test (which itself
+supplied a factory) is superseded by `test_reg_finding1_gateless_*`; and in
+`test_partial_write_whose_finding_is_bound_elsewhere_is_inconsistent` the forged binding, which
+has no request row, is now expected under `orphan_bindings` (was `corrupt_bindings`) — the
+direct consequence of finding 2; its subject (the unbound row → `inconsistent_request`) is
+unchanged.
+
+### Phase 5.5D — discovery-to-investigation integration (2026-12-06, ACCEPTED after independent review FAIL → fixes → PASS)
+Supported discovery findings now become canonical investigations through the **existing**
+service, behind the frozen v1.2 contracts (ARCHITECTURE §4.4–§4.6, §7.1/§7.3/§7.8). Offline
+only: no Discovery UI, no replay, no paid call, no commit/push. The discovery flag still
+defaults off and nothing in the app constructs the discovery service yet (UI wiring is 5.5E).
+
+- **`veylattice/discovery/generated_repository.py`** — `DatasetSnapshot` (recomputes dataset
+  identity, rejects duplicate/out-of-namespace ids, `snapshot_version` = `config.content_hash`
+  of the exact dataset bytes) and `GeneratedCaseRepository`, an immutable single-case
+  `policies.Snapshot` with the unchanged v1.1 catalogue and fixture-identical scoped reads.
+- **`veylattice/discovery/bridge.py`** — the frozen deterministic id `DSC-{FIN|IT}-` + 128-bit
+  domain-separated SHA-256 of canonical `{fingerprint_schema_version, domain, dataset_sha256,
+  finding_fingerprint}` (no pepper); canonical case derivation (stored finding prose never
+  copied); a finding bridges only if its identity recomputes, it is the slice detector's, it is
+  flagged supported **and** the unchanged policy engine proves `request_clarification` on the
+  generated snapshot. Leads (and a tampered "supported" flag) are refused.
+- **`veylattice/discovery/scan_store.py`** — discovery schema **v2**: immutable
+  `generated_case_bindings` (request_id PK, finding_id UNIQUE, fingerprint, dataset_version,
+  snapshot_version, workflow); `record_binding` is equality-on-conflict, never overwrite. A v1
+  (5.5B) discovery DB is **rejected unmodified**, not migrated (it cannot hold a case).
+- **`veylattice/discovery/service.py`** — `DiscoveryService`: requests-first / binding-second
+  `create_case`; `service_for` (router resolver) re-verifies the binding on every call;
+  startup + per-scan `reconcile()` repairs only a recoverable partial write and surfaces
+  corrupt bindings, link-without-request and request-without-binding orphans, and bindings
+  for unloaded datasets — never repaired, rebound or fabricated.
+- **`veylattice/service.py`** (narrow) — `InvestigationService.create_case(request_id, *,
+  expected_snapshot_version)` on the bound repository (pre-insert verification, `INSERT OR
+  IGNORE` + immutable-field equality; PK conflict alone is never success; existing rows never
+  modified, so terminal cases are never reopened) and a thin fail-closed `CaseRouter` (no
+  fallback to the fixture service). Lifecycle, CAS finalisation, approval and audit unchanged.
+
+**Tests (+62; full suite 614 passed, Ruff lint/format clean, `git diff --check` clean).**
+`tests/test_generated_repository.py` (13), `tests/test_discovery_bridge.py` (14),
+`tests/test_discovery_service.py` (32: full investigate→verify→approve→audit and reject on a
+generated case; idempotent/concurrent/cross-restart identity; concurrent scan+create; crash
+after the request commit repaired at startup, by re-scan or by retry; corrupt bindings
+(4 variants) and both orphan classes surfaced, not repaired; PK collision; terminal case not
+reopened; changed dataset version → new case; v1.1 schema/fixtures unaffected; abandoned-run
+recovery; global one-at-a-time guard; gated live path via a fake SDK is alias-only and a
+gateless transport fails closed with zero calls). `tests/test_discovery_store.py` +3 binding
+tests. **Changed existing assertions (intended contract change):** the store's schema-version
+literal `1 → 2` and the structural look-alike test now stamps the current version (so it still
+exercises structural verification rather than the version check).
+
+**Owner review corrections (2026-12-06).** The owner **accepted** discovery schema v2 with
+non-destructive v1 rejection, and the request-id hash key **`fingerprint_schema_version`**
+(ARCHITECTURE §4.4's full name; §7.1 abbreviates it `schema_version`; the frozen spec text is
+not edited, the resolution is recorded in `bridge.py` and HANDOVER §11.12). Two corrections:
+
+1. **Generated evidence provenance labels.** The tool ledger (`tools._retrieval_plan`, the one
+   source both the agent's observed ledger and the canonical replay in
+   `approvals.canonical_evidence` use) now labels evidence for a request in the reserved
+   generated namespace (`config.GENERATED_REQUEST_PREFIX = "DSC-"`) as
+   `synthetic/dataset.json:{suppliers,purchase_orders,invoice_history}`. Every other request
+   keeps the exact legacy `finance.json:*` / `identity.json:*` labels, so v1.1 receipts are
+   byte-identical. Receipt verification is unchanged: it still compares the receipt's evidence
+   with the canonical replay, which now yields the synthetic labels for generated cases.
+   `approvals.py` and `repository.py` are not changed. Source labels are not model-facing
+   (projections never carry them), so the privacy boundary is unaffected.
+2. **Recoverable partial write vs invalid orphans.** Reconciliation now classifies every state
+   explicitly (`ReconciliationClass`, `ReconciliationIssue.kind`). A *recoverable partial write*
+   — the only repaired class — needs **all** of: generated row present, no binding, a stored
+   supported finding of a loaded dataset recomputing to exactly that id, the finding still
+   proving a case, the finding unbound elsewhere, and the row's immutable fields equal to the
+   derived definition. Otherwise the row is an invalid `orphan_request` (no finding recomputes
+   to it) or a new `inconsistent_request` (it looks like a partial write but fails a later
+   condition — previously misreported as an orphan); a row whose finding's dataset is not
+   loaded is `unverifiable`, not orphaned. Bindings are `corrupt_binding` / `orphan_binding` /
+   `unverifiable`. None of these is ever repaired.
+
+**Correction tests (+7; final full suite 621 passed, Ruff lint/format and `git diff --check` clean).** `tests/test_generated_repository.py` +3 (generated labels exact;
+legacy labels exact for FIN-001/IT-001 and equal to the v1.1 repository's for all eight
+fixtures; a generated receipt carrying legacy labels is rejected while the genuine one
+verifies); `tests/test_discovery_service.py` +4 (partial write is the only repaired class and
+repair is idempotent; finding no longer proving a case → inconsistent; finding bound elsewhere
+→ inconsistent + corrupt binding; partial write from an unloaded dataset → unverifiable, then
+repaired once loaded) and the lifecycle test asserts persisted synthetic labels re-verify at
+approval. **Changed existing assertions (intended):** the mismatched-unbound-row test now
+expects `inconsistent_requests` (was `orphan_requests`); the orphan-row test also asserts its
+`kind` and the clarified routing error.
 
 ### Phase 5.5C review fixes — independent review FAIL, four findings resolved (2026-12-06, ACCEPTED on re-review)
 The independent (Codex) review of the uncommitted 5.5C work returned **FAIL** with four

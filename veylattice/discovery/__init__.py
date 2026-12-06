@@ -14,6 +14,15 @@ delivers the first three pieces of the vertical slice:
 * :mod:`veylattice.discovery.scan_store` — the separate, versioned discovery
   database with its own fail-safe open/verify/reject-foreign path.
 
+Checkpoint 5.5D connects supported findings to the existing investigation workflow:
+
+* :mod:`veylattice.discovery.generated_repository` — the immutable, single-case
+  authoritative snapshot (``GeneratedCaseRepository``) over a verified dataset.
+* :mod:`veylattice.discovery.bridge` — the frozen deterministic request id, the
+  canonical case derivation and the supported-vs-lead proof (no writes).
+* :mod:`veylattice.discovery.service` — ``DiscoveryService``: requests-first /
+  binding-second creation, the case-router resolver and reconciliation.
+
 No model call, API key or network access is involved anywhere in this package.
 """
 

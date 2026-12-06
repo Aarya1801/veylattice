@@ -24,8 +24,9 @@ infrastructure or systems monitoring.
 > [Limitations](#limitations).
 
 > **Feature branch.** You are viewing `feat/proactive-discovery-v1.2`, which carries
-> the accepted v1.2 extension work — local proactive discovery (checkpoint 5.5B) and
-> the outbound privacy boundary (checkpoint 5.5C). It is **not yet merged to `main`**.
+> the accepted v1.2 extension work — local proactive discovery (checkpoint 5.5B), the
+> outbound privacy boundary (checkpoint 5.5C) and the discovery-to-investigation bridge
+> (checkpoint 5.5D). It is **not yet merged to `main`**.
 > Content marked *feature branch* describes that work; everything else matches `main`.
 
 ---
@@ -103,6 +104,10 @@ Accepted on this feature branch (not yet merged to `main`):
 
 - **Proactive discovery engine** — a deterministic, offline scan of a reproducible
   10,000-record synthetic dataset, disabled by default behind a feature flag.
+- **Discovery-to-investigation bridge** — a policy-supported finding becomes a
+  standard case, idempotently, and runs through the *unchanged* investigate →
+  verify → approve → audit workflow; investigative leads cannot become cases. There
+  is no Discovery UI yet, so this is reachable from code and tests only.
 - **Outbound privacy boundary** — always-on in live mode: typed allowlist
   projections, run-scoped identifier aliasing, and a last-outbound gate that
   validates the complete provider request body and fails closed (see
@@ -396,6 +401,7 @@ count:
 | Anthropic SDK integration & one-case live smoke | Implemented; one successful live smoke run (IT-001). Full evaluation pending | `main` |
 | Proactive-discovery engine v1.2 (synthetic dataset, deterministic amount-discrepancy detector, finding fingerprint, versioned discovery store), feature-flagged **off** | Implemented & accepted; offline only | `feat/proactive-discovery-v1.2` |
 | Outbound privacy boundary (typed projections, identifier aliasing, receipt guard, last-outbound gate, trace envelope) — always-on in live mode | Implemented, independently reviewed (FAIL → four findings fixed → PASS) and accepted; verified offline with a fake SDK client; not yet exercised in a live run | `feat/proactive-discovery-v1.2` |
+| Discovery-to-investigation bridge (deterministic case identity, idempotent case creation, durable finding↔case bindings, crash reconciliation, fail-closed case routing) | Implemented, independently reviewed (FAIL → three findings fixed → PASS) and accepted; offline only; no Discovery UI yet | `feat/proactive-discovery-v1.2` |
 | Live evaluation run (Phase 6) and reporting (Phase 7) | Not implemented / not run | planned |
 
 The eight-case live evaluation ([`docs/EVALUATION.md`](docs/EVALUATION.md)) has
@@ -405,9 +411,9 @@ smoke above is a single trial, not that suite.
 **Feature-branch results** (branch `feat/proactive-discovery-v1.2`; all figures
 are over **synthetic** data and this work is not yet merged to `main`):
 
-- **552 passing tests** offline (the 357 core tests, 44 proactive-discovery tests and
-  151 privacy-boundary tests); Ruff lint and format clean. Remote CI status for the
-  latest branch commit is not claimed here.
+- **632 passing tests** offline (the 357 core tests, 124 proactive-discovery and
+  bridge tests, and 151 privacy-boundary tests); Ruff lint and format clean. Remote CI
+  status for the latest branch commit is not claimed here.
 - The deterministic discovery engine scans a reproducible **10,000-record**
   synthetic dataset (400 suppliers, 3,000 purchase orders, 5,000 invoices, 1,600
   invoice-history entries) and surfaces **80 amount discrepancies** — **40
@@ -419,6 +425,14 @@ are over **synthetic** data and this work is not yet merged to `main`):
   through the gate with a fake SDK client: **8/8** reach the oracle outcome with a
   verified receipt, and no seeded canary appears in any captured request body or
   trace. These are offline code-behaviour results, not model-accuracy measurements.
+- The bridge turns a **policy-supported** finding into a case with a deterministic
+  identity, so repeated or concurrent creation yields exactly one case. That case
+  completes the unchanged investigate → verify → approve → audit workflow with a
+  receipt that verifies **only** against its pinned dataset version. A crash between
+  the two database writes is repaired on restart; corrupt bindings and cross-database
+  orphans are reported and never auto-repaired. In live mode a generated case can only
+  run behind the privacy gate: without it, the run fails closed with zero provider
+  calls (verified with fake transports, not a live run).
 
 ## Limitations
 
@@ -447,9 +461,9 @@ Planned v1.2 work (design docs in [`docs/v1.2/`](docs/v1.2/)):
 1. **Live re-proof under the privacy boundary** — the boundary is implemented and
    accepted on this branch (offline-verified); a live run must still show each case
    reaching its outcome through approved facts only (part of Phase 6).
-2. **Proactive-discovery integration** — surface the discovery engine's findings in
-   the workspace UI (a discovery/inbox view over detected discrepancies and leads),
-   graduating it from the feature branch behind its flag.
+2. **Discovery UI** — the engine and the finding-to-case bridge are accepted on this
+   branch; a Discovery view (findings, leads, create/open case) behind the feature
+   flag is still to be built before the extension can graduate from the branch.
 3. **Genuine replay** — persist the privacy-safe trace envelopes captured from live
    runs and make the replay mode functional end-to-end.
 4. **Benchmarking & live evaluation (Phase 6)** — run the eight-case live suite and
@@ -475,7 +489,8 @@ veylattice/          application package
   config.py          environment/config + credential resolution
   evaluation.py      evaluation harness (plan defined; full run pending)
   sampling.py        synthetic sample investigator
-  discovery/         (feature branch) synthetic generator, detectors, findings store
+  discovery/         (feature branch) synthetic generator, detectors, findings store,
+                     generated-case repository, finding-to-case bridge + service
   privacy/           (feature branch) projections, aliasing, receipt guard,
                      outbound gate, trace envelope
   prompts/           the investigator system prompt
@@ -484,7 +499,7 @@ data/                synthetic JSON fixtures (requests, finance, identity,
                      synthetic/ (feature branch: pinned discovery dataset + manifest)
 docs/                specification, architecture, evaluation, handover, reviews/;
                      v1.2/ (feature branch: extension specifications)
-tests/               the offline test suite (20 modules on this branch; 11 on `main`)
+tests/               the offline test suite (23 modules on this branch; 11 on `main`)
 app.py               Streamlit entry point (`streamlit run app.py`)
 .github/workflows/   CI (ci.yml)
 ```

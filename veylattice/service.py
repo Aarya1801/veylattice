@@ -40,6 +40,7 @@ from .repository import (
     INVESTIGATION_SUCCEEDED,
     FixtureRepository,
     RepositoryError,
+    authoritative_scope,
     compare_and_set_request_state,
     current_run,
     finish_investigation_cas,
@@ -101,6 +102,24 @@ class StaleFinalisationError(ServiceError):
     """An investigation's run was recovered/abandoned before it could be
     finalised, so its (otherwise successful) result was discarded rather than
     resurrecting the abandoned run."""
+
+
+class CaseIntegrityError(ServiceError):
+    """``create_case`` refused: snapshot-version mismatch, an invalid immutable
+    request, or a primary-key collision with a row whose immutable fields differ.
+    A PK conflict is never treated as success on its own (finding 7)."""
+
+
+class CaseRoutingError(ServiceError):
+    """A request could not be routed to its authoritative service (fail closed)."""
+
+
+@dataclass(frozen=True)
+class CaseCreation:
+    """Result of :meth:`InvestigationService.create_case`."""
+
+    request_id: str
+    created: bool  # False: the identical row already existed (idempotent)
 
 
 def _utc_now() -> str:
@@ -294,6 +313,55 @@ class InvestigationService:
             # verified" for display purposes; never surfaced as verified.
             return False
         return True
+
+    # -- idempotent case creation (v1.2, 5.5D) ----------------------------- #
+
+    def create_case(self, request_id: str, *, expected_snapshot_version: str) -> CaseCreation:
+        """Idempotently insert the bound repository's immutable ``NEW`` request row.
+
+        Operates only on this service's **already-bound** authoritative repository
+        (no snapshot is passed in). Before inserting it verifies the repository's
+        snapshot version equals ``expected_snapshot_version`` and that the
+        repository's request is the immutable ``NEW`` definition with its exact
+        authoritative scope. Persistence is ``INSERT OR IGNORE``; on a primary-key
+        conflict the existing row is read and must match the immutable
+        ``workflow``/``subject``/``department`` exactly — otherwise this is a
+        collision (:class:`CaseIntegrityError`), never success. An existing row is
+        never modified, so a progressed or terminal case is never reset or reopened.
+        No lifecycle, investigation, finalisation or approval rule is bypassed: the
+        row starts in ``NEW`` and every later transition goes through the unchanged
+        methods below. (The discovery-side binding/snapshot equality is enforced by
+        the discovery service, which owns the cross-DB protocol.)
+        """
+        if self._repo.fixture_version != expected_snapshot_version:
+            raise CaseIntegrityError(
+                f"bound snapshot version does not equal the expected version for {request_id!r}"
+            )
+        try:
+            request = self._repo.get_request(request_id)
+        except RepositoryError as exc:
+            raise CaseIntegrityError(
+                f"request {request_id!r} is not part of the bound snapshot"
+            ) from exc
+        if (
+            request.request_id != request_id
+            or request.state is not RequestState.NEW
+            or request.allowed_references != authoritative_scope(request)
+        ):
+            raise CaseIntegrityError(f"request {request_id!r} is not a valid immutable NEW case")
+        created = seed_requests(self._conn, (request,)) == 1
+        if not created:
+            row = get_request_row(self._conn, request_id)
+            if (
+                row is None
+                or row["workflow"] != request.workflow.value
+                or row["subject"] != request.subject
+                or row["department"] != request.department
+            ):
+                raise CaseIntegrityError(
+                    f"request id {request_id!r} collides with an existing, different row"
+                )
+        return CaseCreation(request_id=request_id, created=created)
 
     # -- restart recovery -------------------------------------------------- #
 
@@ -522,3 +590,84 @@ class InvestigationService:
             reason=reason,
             actor=actor,
         )
+
+
+class CaseRouter:
+    """Thin case-service router (v1.2, ARCHITECTURE §4.6, finding 5).
+
+    A main-DB ``requests`` row carries no snapshot kind or dataset version, so a
+    generated case cannot be routed or re-verified by the fixture-bound service.
+    The router sends each request to the service bound to its own authoritative
+    snapshot **before** investigate / display / approve / reject:
+
+    * a fixture request goes to the ``default`` (fixture-bound) service;
+    * any other id goes to ``resolver`` — the discovery service, which reconstructs
+      the immutable generated repository from the durable binding.
+
+    It fails closed: an id the resolver cannot route, a resolver error, a resolved
+    service on a different main database, or a resolved service whose snapshot does
+    not hold the id all raise :class:`CaseRoutingError`. There is never a fallback to
+    the fixture service. The services' own lifecycle, approval and audit code is
+    reused unchanged.
+    """
+
+    def __init__(
+        self,
+        default: InvestigationService,
+        *,
+        resolver: Callable[[str], InvestigationService] | None = None,
+    ) -> None:
+        self._default = default
+        self._fixture_ids = frozenset(r.request_id for r in default.list_requests())
+        self._resolver = resolver
+
+    @property
+    def default(self) -> InvestigationService:
+        return self._default
+
+    def service_for(self, request_id: str) -> InvestigationService:
+        if request_id in self._fixture_ids:
+            return self._default
+        if self._resolver is None:
+            raise CaseRoutingError(f"no authoritative service can route {request_id!r}")
+        try:
+            service = self._resolver(request_id)
+        except Exception as exc:
+            raise CaseRoutingError(f"request {request_id!r} could not be routed") from exc
+        if not isinstance(service, InvestigationService):
+            raise CaseRoutingError(f"request {request_id!r} resolved to no service")
+        if service.connection is not self._default.connection:
+            raise CaseRoutingError(f"request {request_id!r} resolved to a foreign database")
+        try:
+            service.get_request(request_id)
+        except RepositoryError as exc:
+            raise CaseRoutingError(
+                f"request {request_id!r} is not held by its resolved snapshot"
+            ) from exc
+        return service
+
+    # -- routed operations (each re-resolves; nothing is cached) ------------ #
+
+    def start_investigation(self, request_id: str) -> InvestigationResult:
+        return self.service_for(request_id).start_investigation(request_id)
+
+    def approve(self, request_id: str, **kwargs) -> approvals.ApprovalResult:
+        return self.service_for(request_id).approve(request_id, **kwargs)
+
+    def reject(self, request_id: str, **kwargs) -> approvals.RejectionResult:
+        return self.service_for(request_id).reject(request_id, **kwargs)
+
+    def get_request(self, request_id: str):
+        return self.service_for(request_id).get_request(request_id)
+
+    def request_state(self, request_id: str) -> RequestState:
+        return self.service_for(request_id).request_state(request_id)
+
+    def final_receipt(self, request_id: str) -> DecisionReceipt | None:
+        return self.service_for(request_id).final_receipt(request_id)
+
+    def verify_current_receipt(self, request_id: str) -> bool:
+        return self.service_for(request_id).verify_current_receipt(request_id)
+
+    def case_evidence(self, request_id: str) -> FinanceEvidence | ItEvidence | None:
+        return self.service_for(request_id).case_evidence(request_id)

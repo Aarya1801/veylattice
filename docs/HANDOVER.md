@@ -864,9 +864,12 @@ Delivered in owner-authorised sub-slices:
 - **Re-review: PASS — 5.5C accepted.** All four findings confirmed resolved. README updated
   (feature-branch status, accepted privacy capabilities, 552 tests); `AGENTS.md` gained the
   mandatory Public Repository Safety section (referenced from `CLAUDE.md`).
-- **Next:** 5.5D investigation bridge — not started; awaits owner authorisation.
+- **Next (at the time):** 5.5D investigation bridge — since authorised and implemented (§11.12).
 
-5.5D–5.5F remain unimplemented. See §11.6–§11.8 for the owner decisions, document index and
+**Checkpoint 5.5D (discovery-to-investigation integration) is ACCEPTED (6 Dec 2026): the
+independent review returned FAIL (3 findings), all three were fixed, and the re-review
+returned PASS (§11.12).** 5.5E–5.5F remain
+unimplemented. See §11.6–§11.8 for the owner decisions, document index and
 roadmap; §11.9 for the design-review decisions; **§11.10 for the design-review acceptance and
 the updated baseline; §11.11 for CI confirmation, the 5.5A freeze and the extension branch.**
 
@@ -1155,3 +1158,71 @@ alternative removed), the owner **accepts and freezes the reconciled v1.2 specif
 **Next authorised task:** 5.5B — synthetic dataset + local discovery engine (the deterministic
 vertical-slice detector only), on the extension branch, behind `discovery_enabled=False`,
 fully offline with no paid call — and only when the owner explicitly authorises it.
+
+### 11.12 Checkpoint 5.5D — discovery-to-investigation integration (6 Dec 2026, ACCEPTED)
+**Status: ACCEPTED — independent review FAIL → three findings fixed → re-review PASS; owner
+accepted 6 Dec 2026.** Offline
+only; no Discovery UI, replay, paid call, commit or push. The discovery flag still defaults off
+and nothing in the app constructs the discovery service (UI wiring is 5.5E).
+
+- **New:** `veylattice/discovery/generated_repository.py` (`DatasetSnapshot`,
+  `GeneratedCaseRepository` — immutable single-case `policies.Snapshot`, unchanged v1.1
+  catalogue, `fixture_version` = content hash of the exact dataset bytes);
+  `veylattice/discovery/bridge.py` (frozen deterministic id, canonical case derivation,
+  supported-vs-lead proof via the unchanged policy engine; no writes);
+  `veylattice/discovery/service.py` (`DiscoveryService`: requests-first / binding-second
+  `create_case`, `service_for` router resolver re-verifying every call, startup + per-scan
+  `reconcile()`); tests `test_generated_repository.py`, `test_discovery_bridge.py`,
+  `test_discovery_service.py`.
+- **Changed (narrow):** `veylattice/service.py` (`InvestigationService.create_case` on the bound
+  repository + fail-closed `CaseRouter`; lifecycle/finalisation/approval/audit untouched);
+  `veylattice/discovery/scan_store.py` (schema v2 + `generated_case_bindings`);
+  `veylattice/tools.py` (provenance labels, below); `veylattice/config.py` (two constants);
+  `tests/test_discovery_store.py`.
+
+**Owner decisions recorded (6 Dec 2026).**
+1. **Discovery schema v2 accepted, with non-destructive v1 rejection.** A v1 (5.5B) discovery
+   database is rejected before any write and its bytes preserved; it is never migrated (it
+   cannot hold a generated case, so its scan state is re-derivable).
+2. **Request-id hash key = `fingerprint_schema_version` accepted.** ARCHITECTURE §4.4 uses this
+   full name; §7.1 abbreviates it `schema_version`. The implementation hashes
+   `{fingerprint_schema_version, domain, dataset_sha256, finding_fingerprint}` with value
+   `findings.FINGERPRINT_SCHEMA_VERSION`. The frozen v1.2 spec text is **not** edited; this
+   entry (and the `bridge.py` docstring) is the recorded resolution.
+
+**Corrections applied after review.**
+- **Evidence provenance.** Generated-case evidence is labelled
+  `synthetic/dataset.json:{suppliers,purchase_orders,invoice_history}`; fixture cases keep the
+  exact legacy `finance.json:*` / `identity.json:*` labels. The label is chosen in the single
+  ledger plan (`tools._retrieval_plan`) from the reserved `DSC-` namespace, which both the
+  agent's observed ledger and `approvals.canonical_evidence` use, so receipt verification still
+  compares against the canonical replay (a generated receipt with legacy labels is rejected).
+  `approvals.py`/`repository.py` unchanged; labels are not model-facing.
+- **Recoverable partial write vs invalid orphans** (`ReconciliationClass`). Only a
+  *recoverable partial write* is repaired: generated row present, no binding, a stored
+  supported finding of a loaded dataset recomputes to exactly that id, the finding still proves
+  a case, it is unbound elsewhere, and the row's immutable fields match. Everything else is
+  surfaced and never repaired: `orphan_request` (no finding recomputes to the row),
+  `inconsistent_request` (looks like a partial write but fails a later condition),
+  `orphan_binding` (binding without request row), `corrupt_binding`, and `unverifiable`
+  (dataset not loaded). Invalid states need fresh investigation or explicit supersession.
+
+**Verification (final local gates, 6 Dec 2026).** `uv run ruff check .` clean, `uv run ruff format --check .` clean, `uv run pytest` **621 passed** (552 accepted 5.5C baseline + 69 new), `git diff --check` clean.
+**Independent 5.5D review: FAIL (3 findings) → fixed → re-review PASS → accepted.**
+1. **HIGH** — `DiscoveryService(mode="live")` accepted an arbitrary investigator factory, so an
+   ungated transport received canonical ids. Fix: live mode is composed **inside** the discovery
+   service from a required `live_transport` via the existing `agent.live_privacy_wiring` +
+   `Investigator(require_gate=True)` (the same composition as UI live mode and
+   `run_live_smoke`); a caller factory is refused in live mode; a gateless transport fails
+   closed with `privacy_blocked` and zero calls. No new privacy mechanism.
+2. **MEDIUM** — a binding with no request row and an unloaded dataset was classified
+   `unverifiable`. Fix: `reconcile()` checks request-row existence first, so it is always
+   `orphan_binding`.
+3. **MEDIUM** — invoice history escaped namespace validation (`INV-1042` accepted). Fix:
+   `DatasetSnapshot` validates history ids (`DSC` namespace), supplier membership and
+   `(invoice_id, supplier_id)` uniqueness, and namespace-checks the PO/invoice reference fields.
+Each finding has a regression test that fails with its fix reverted (see CHANGELOG). Final
+local gates after the fixes: Ruff lint + format clean, `uv run pytest` **632 passed**,
+`git diff --check` clean.
+
+**Next:** 5.5E Discovery UI — not started; only when the owner authorises it.

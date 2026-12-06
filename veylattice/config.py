@@ -35,6 +35,13 @@ SYNTHETIC_DATA_SUBDIR = "synthetic"
 SYNTHETIC_DATASET_FILE = "dataset.json"  # scan input (agent/scanner-visible)
 SYNTHETIC_MANIFEST_FILE = "manifest.json"  # ground-truth labels (isolated like the oracle)
 
+# v1.2 generated-case namespace (ARCHITECTURE §4.1): discovery-generated request ids
+# start with this prefix, which no fixture id uses. Evidence for such a request is
+# served from the synthetic dataset, so its retrieval provenance label names that file
+# (relative to the data directory, like the legacy ``finance.json:*`` labels).
+GENERATED_REQUEST_PREFIX = "DSC-"
+SYNTHETIC_SOURCE_LABEL = f"{SYNTHETIC_DATA_SUBDIR}/{SYNTHETIC_DATASET_FILE}"
+
 
 def find_repo_root(start: Path | None = None) -> Path:
     """Ascend from ``start`` (or this file) until a directory with pyproject.toml."""

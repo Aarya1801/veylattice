@@ -224,6 +224,21 @@ class _Category:
     source: str  # provenance label
 
 
+def _source_files(request: BusinessRequest) -> tuple[str, str]:
+    """The ``(finance, identity)`` provenance prefixes for a request's ledger.
+
+    A request in the reserved generated namespace (v1.2 discovery cases, ``DSC-``)
+    is served from the pinned synthetic dataset, so its evidence is labelled with
+    that file; every other request keeps the exact legacy fixture labels, so v1.1
+    receipts are byte-identical. Both the agent's observed ledger and the canonical
+    replay in ``approvals.canonical_evidence`` build their entries here, so receipt
+    verification compares like with like.
+    """
+    if request.request_id.startswith(config.GENERATED_REQUEST_PREFIX):
+        return config.SYNTHETIC_SOURCE_LABEL, config.SYNTHETIC_SOURCE_LABEL
+    return config.FINANCE_FILE, config.IDENTITY_FILE
+
+
 def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
     """The exact ordered set of scoped retrievals a complete investigation needs.
 
@@ -231,6 +246,7 @@ def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
     used only to track what the agent *actually* retrieves; nothing here performs
     a lookup.
     """
+    finance_file, identity_file = _source_files(request)
     if request.workflow is Workflow.FINANCE:
         fi = request.finance_inputs
         assert fi is not None  # guaranteed by BusinessRequest validation
@@ -240,7 +256,7 @@ def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
                 "purchase_order",
                 "no_reference",
                 None,
-                f"{config.FINANCE_FILE}:purchase_orders",
+                f"{finance_file}:purchase_orders",
             )
         else:
             po = _Category(
@@ -248,7 +264,7 @@ def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
                 "purchase_order",
                 "entity",
                 fi.po_ref,
-                f"{config.FINANCE_FILE}:purchase_orders",
+                f"{finance_file}:purchase_orders",
             )
         return (
             _Category(
@@ -256,7 +272,7 @@ def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
                 "supplier",
                 "entity",
                 fi.supplier_ref,
-                f"{config.FINANCE_FILE}:suppliers",
+                f"{finance_file}:suppliers",
             ),
             po,
             _Category(
@@ -264,32 +280,28 @@ def _retrieval_plan(request: BusinessRequest) -> tuple[_Category, ...]:
                 "invoice_history",
                 "related",
                 fi.supplier_ref,
-                f"{config.FINANCE_FILE}:invoice_history",
+                f"{finance_file}:invoice_history",
             ),
         )
     it = request.it_inputs
     assert it is not None  # guaranteed by BusinessRequest validation
     return (
-        _Category(
-            "employee", "employee", "entity", it.employee_ref, f"{config.IDENTITY_FILE}:employees"
-        ),
+        _Category("employee", "employee", "entity", it.employee_ref, f"{identity_file}:employees"),
         _Category(
             "software",
             "software",
             "entity",
             it.software_ref,
-            f"{config.IDENTITY_FILE}:software_catalogue",
+            f"{identity_file}:software_catalogue",
         ),
         _Category(
             "manager_approval",
             "manager_approval",
             "related",
             f"{it.employee_ref}:{it.software_ref}",
-            f"{config.IDENTITY_FILE}:manager_approvals",
+            f"{identity_file}:manager_approvals",
         ),
-        _Category(
-            "licence", "licence", "related", it.software_ref, f"{config.IDENTITY_FILE}:licences"
-        ),
+        _Category("licence", "licence", "related", it.software_ref, f"{identity_file}:licences"),
     )
 
 
