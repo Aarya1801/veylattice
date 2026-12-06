@@ -5,6 +5,12 @@ a specification or architecture document. The authoritative documents below take
 precedence over anything written here; if this file ever conflicts with them,
 follow them and correct this file.
 
+> **Note on statuses.** This file is an append-only development log. The phase and
+> status annotations below (including "(not committed)", "no live/paid call" and
+> similar) are **point-in-time** records from the moment each entry was written and
+> are not re-synchronised afterwards. For the authoritative current state of the
+> project, see `CHANGELOG.md` and the phase reviews in `docs/reviews/`.
+
 ## 1. Project purpose and non-negotiable principles
 Veylattice is a local-first, industry-agnostic **agentic operations intelligence**
 workspace. One shared agent + pipeline drives **two** workflows — finance/
@@ -99,11 +105,17 @@ Non-negotiables:
   = **212 passed**; Ruff lint/format, `uv lock --check`, `uv sync --locked` and
   `git diff --check` all clean. **Stopped at the Phase 3C readiness checkpoint; the
   live smoke test is NOT executed and awaits explicit owner authorisation.**
-- **Remaining before a live claim:** the owner must run the one-case smoke test with
-  purchased credits (model id `claude-haiku-5-5` and SDK compatibility confirmed; the
-  `AnthropicTransport` request/usage mapping and `thinking` disable remain unexercised
-  against a real endpoint until then). The live evaluation batch preflight/caps (8
-  cases, 10 attempts/case) belong to the Phase 6 evaluation runner.
+- **Live verification — one-case smoke DONE; full evaluation still pending.** The
+  owner-authorised one-case live smoke test has now been **run successfully on
+  IT-001** (`claude-haiku-5-5`): verified Decision Receipt, 5/5 evidence checks, 7
+  tool calls, 6.474 s, estimated USD 0.001763. This exercises the
+  `AnthropicTransport` request/usage mapping and the `thinking`-disabled config
+  against a real endpoint for one case, satisfying the Phase 3 "pending live
+  verification" note above **for that one case**. It is a **single readiness trial,
+  not the evaluation suite**: the Phase 6 live evaluation batch (8 cases, 10
+  attempts/case preflight/caps) belongs to the evaluation runner and remains
+  **not run**. (The two Phase 3/3C entries above are preserved as point-in-time
+  checkpoint records — see the status note at the top of this file.)
 - **Phase 4 (approval and audit) — FORMALLY ACCEPTED (complete).** Final independent
   review at `41f1df4` returned **PASS**: all six findings independently resolved, **305
   tests passed**, all quality gates passed. Baseline committed at `2b07583`; corrections
@@ -671,12 +683,13 @@ Constraints carried into Phase 3:
   Config reads `ANTHROPIC_API_KEY` from the environment/`.env` but it is unused until
   Phase 3. `.env` is git-ignored; `.env.example` is the template. Never read/print
   `.env` contents or commit secrets.
-- **No paid API calls have been made.** The owner will purchase ~US$5–10 of Anthropic
-  credits when live integration is authorised. Before any paid inference: verify model
-  id (`claude-haiku-5-5`) and SDK compatibility and confirm pricing with the owner.
+- **Paid API usage so far: one IT-001 live smoke test** (`claude-haiku-5-5`, estimated
+  USD 0.001763); no other paid calls. The full Phase 6 live evaluation (8 cases) has
+  **not** been run. Before any further paid inference: verify model id
+  (`claude-haiku-5-5`) and SDK compatibility and confirm pricing with the owner.
 
 ## 10. Git workflow
-- Private GitHub repo `Aarya1801/veylattice`; work on `main`, remote `origin`.
+- GitHub repository `Aarya1801/veylattice`; work on `main`, remote `origin`.
 - At each phase boundary: review → run gates → update `CHANGELOG.md` → **owner-approved**
   commit → push → confirm CI. No unauthorised commits, pushes or scope changes; no
   history rewriting. Implement only the authorised phase and stop at the gate.
